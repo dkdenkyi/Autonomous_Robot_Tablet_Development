@@ -1,0 +1,16 @@
+AI.R-Autonomous_Robot/
+
+
+Snower_whole_3d.stl
+
+# Python
+venv/
+__pycache__/
+*.pyc
+
+# Build outputs
+build/
+dist/
+
+# Env files
+.env

@@ -1,0 +1,11 @@
+# GUI framework
+PySide6>=6.5,<7
+
+# OpenCV for Python
+opencv-python>=4.7,<5
+
+# NumPy compatible with ROS 2 Humble and cv_bridge
+numpy>=1.23,<2
+
+# Optional: for image conversions if needed
+# cv_bridge is provided by ROS 2 installation, not via pip
