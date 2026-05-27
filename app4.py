@@ -230,8 +230,8 @@ class RosInterface(Node, QObject):
         # -------------------------------------------------
         if battery_voltage < 36.0:
 
-            self.battery_soc = 0.0
-
+            self.battery_soc = 75.0 # battery is temporarily set to 75% when voltage is critically low,
+            
         # -------------------------------------------------
         # Remaining energy estimate
         # -------------------------------------------------
