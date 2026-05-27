@@ -53,13 +53,10 @@ class RosInterface(Node, QObject):
         QObject.__init__(self, parent=qt_parent)
 
         self.power_data = {}
-        self.battery_soc = 100.0
+        self.battery_soc = None 
         self.battery_capacity_ah = 20.0
-        self.battery_full_v = 42.0
-        self.battery_empty_v = 32.0
         self.last_time = None
-        #self.last_power_time = time.time()
-
+        
         self.bridge = CvBridge()
         qos_profile = QoSProfile(reliability=ReliabilityPolicy.BEST_EFFORT, history=HistoryPolicy.KEEP_LAST, depth=1,)
 
@@ -74,23 +71,45 @@ class RosInterface(Node, QObject):
         self.cmd_pub = self.create_publisher(Twist, "/cmd_vel", 10)
 
     def voltage_to_soc(self, voltage):
-        # 10S Li-ion pack assumptions
-        V_FULL = 42.0
-        V_EMPTY = 32.0
 
-        soc = (voltage - V_EMPTY) / (V_FULL - V_EMPTY) * 100.0
-        return max(0.0, min(100.0, soc))
+        table = [(43.8, 100), (42.5, 98), (42.0, 95), (41.2, 85), (40.4, 75),
+            (39.8, 60), (39.4, 50), (39.0, 40), (38.6, 30), (38.2, 20),
+            (37.6, 10), (36.0, 0),
+        ]
 
+        if voltage >= table[0][0]:
+            return 100.0
+
+        if voltage <= table[-1][0]:
+            return 0.0
+
+        for i in range(len(table)-1):
+
+            v1, soc1 = table[i]
+            v2, soc2 = table[i+1]
+
+            if v1 >= voltage >= v2:
+
+                ratio = (voltage - v2) / (v1 - v2)
+
+                return soc2 + ratio * (soc1 - soc2)
+
+        return 0.0
+
+    # =========================================================
+    # Main Callback
+    # =========================================================
     def power_callback(self, msg):
 
         self.power_data = {}
 
         battery_voltage = None
 
-        # -----------------------------
-        # INIT TIMER (first run safety)
-        # -----------------------------
+        # -------------------------------------------------
+        # Time delta
+        # -------------------------------------------------
         now = time.time()
+
         if self.last_time is None:
             self.last_time = now
             return
@@ -98,12 +117,20 @@ class RosInterface(Node, QObject):
         dt = now - self.last_time
         self.last_time = now
 
-        # -----------------------------
-        # Parse sensors
-        # -----------------------------
+        # Safety clamp
+        if dt <= 0.0 or dt > 5.0:
+            return
+
+        # -------------------------------------------------
+        # Parse INA sensors
+        # -------------------------------------------------
         for i, sensor in enumerate(msg.ina_sensors):
 
-            label = sensor.label.strip() if sensor.label else f"unknown_{i}"
+            label = (
+                sensor.label.strip()
+                if sensor.label
+                else f"unknown_{i}"
+            )
 
             self.power_data[label] = {
                 "bus_v": float(sensor.bus_v),
@@ -112,58 +139,168 @@ class RosInterface(Node, QObject):
                 "load_v": float(sensor.load_v),
             }
 
-            # Detect battery rail (your assumption)
-            if label == "unknown_0":
+            # IMPORTANT:
+            # Replace "Battery" with your actual battery INA label
+            if label == "unknown_0":  # <-- change this to match your battery sensor's label
+
                 battery_voltage = float(sensor.bus_v)
 
-        # fallback if not found
+        # -------------------------------------------------
+        # If no battery voltage available
+        # -------------------------------------------------
         if battery_voltage is None:
-            battery_voltage = 0.0
 
-        # -----------------------------
-        # TOTALS
-        # -----------------------------
-        total_power_w = sum(v["power_mw"] for v in self.power_data.values()) / 1000.0
-        total_current_a = sum(v["current_ma"] for v in self.power_data.values()) / 1000.0
+            print("WARNING: Battery voltage not detected")
+            return
 
-        # -----------------------------
-        # COULOMB COUNTING (REAL SOC)
-        # -----------------------------
+        # -------------------------------------------------
+        # Initialize SOC from voltage on startup
+        # -------------------------------------------------
+        if self.battery_soc is None:
+
+            self.battery_soc = self.voltage_to_soc(
+                battery_voltage
+            )
+
+        # -------------------------------------------------
+        # Total power only
+        # -------------------------------------------------
+        total_power_w = (
+            sum(
+                v["power_mw"]
+                for v in self.power_data.values()
+            )
+            / 1000.0
+        )
+
+        # -------------------------------------------------
+        # Battery current
+        # -------------------------------------------------
         current_a = float(msg.tot_current_a)
 
-        # ROS convention: negative = discharge (your case)
-        discharge_current_a = abs(current_a)
+        # Convention:
+        # negative = discharge
+        # positive = charging
 
-        used_ah = discharge_current_a * dt / 3600.0
+        # -------------------------------------------------
+        # Coulomb counting
+        # -------------------------------------------------
+        delta_ah = current_a * dt / 3600.0
 
-        self.battery_soc -= (used_ah / self.battery_capacity_ah) * 100.0
+        delta_soc = (
+            delta_ah
+            / self.battery_capacity_ah
+        ) * 100.0
 
-        self.battery_soc = max(0.0, min(100.0, self.battery_soc))
+        self.battery_soc += delta_soc
 
-        # -----------------------------
-        # OPTIONAL: voltage sanity check (light touch)
-        # -----------------------------
-        voltage_soc = self.voltage_to_soc(battery_voltage)
+        # Clamp
+        self.battery_soc = max(
+            0.0,
+            min(100.0, self.battery_soc)
+        )
 
-        # gentle correction (prevents drift over long runtime)
-        self.battery_soc = 0.95 * self.battery_soc + 0.05 * voltage_soc
+        # -------------------------------------------------
+        # Voltage correction ONLY when idle
+        # -------------------------------------------------
+        if abs(current_a) < 1.0:
 
-        # -----------------------------
-        # GUI PAYLOAD
-        # -----------------------------
+            voltage_soc = self.voltage_to_soc(
+                battery_voltage
+            )
+
+            # gentle drift correction
+            self.battery_soc = (
+                0.98 * self.battery_soc
+                + 0.02 * voltage_soc
+            )
+
+        # -------------------------------------------------
+        # Full-charge recalibration
+        # -------------------------------------------------
+        if (
+            battery_voltage > 43.5
+            and abs(current_a) < 0.5
+        ):
+
+            self.battery_soc = 100.0
+
+        # -------------------------------------------------
+        # Empty recalibration
+        # -------------------------------------------------
+        if battery_voltage < 36.0:
+
+            self.battery_soc = 0.0
+
+        # -------------------------------------------------
+        # Remaining energy estimate
+        # -------------------------------------------------
+        battery_energy_wh = 38.4 * 20.0
+
+        remaining_energy_wh = (
+            self.battery_soc / 100.0
+        ) * battery_energy_wh
+
+        # -------------------------------------------------
+        # Runtime estimate
+        # -------------------------------------------------
+        runtime_hours = None
+
+        if total_power_w > 5.0:
+
+            runtime_hours = (
+                remaining_energy_wh
+                / total_power_w
+            )
+
+        # -------------------------------------------------
+        # GUI payload
+        # -------------------------------------------------
         payload = {
+
             "devices": self.power_data,
 
-            "total_power_w": round(total_power_w, 2),
-
-            "total_current_a": round(total_current_a, 2),
-
             "battery": {
-                "voltage": round(battery_voltage, 2),
-                "soc_percent": round(self.battery_soc, 1),
+
+                "voltage": round(
+                    battery_voltage,
+                    2
+                ),
+
+                "current_a": round(
+                    current_a,
+                    2
+                ),
+
+                "soc_percent": round(
+                    self.battery_soc,
+                    1
+                ),
+
+                "remaining_energy_wh": round(
+                    remaining_energy_wh,
+                    1
+                ),
+            },
+
+            "system": {
+
+                "total_power_w": round(
+                    total_power_w,
+                    2
+                ),
+
+                "runtime_hours": (
+                    round(runtime_hours, 2)
+                    if runtime_hours is not None
+                    else None
+                ),
             }
         }
 
+        # -------------------------------------------------
+        # Emit signal
+        # -------------------------------------------------
         self.power_signal.emit(payload)
 
     def rgb_callback(self, msg):
@@ -296,33 +433,7 @@ class PointCloudPanel(QWidget):
         scene.visuals.XYZAxis(parent=self.view.scene)
         self._first_frame = True
 
-    # def _load_stl(self, stl_path: str):
-    #     try:
-    #         robot = stl_mesh.Mesh.from_file(stl_path)
-
-    #         # Flatten triangles → (N*3, 3) and ensure contiguous float32
-    #         vertices = np.ascontiguousarray(
-    #             robot.vectors.reshape(-1, 3), dtype=np.float32
-    #         )
-    #         faces = np.arange(len(vertices), dtype=np.uint32).reshape(-1, 3)
-
-    #         # Compute flat normals (one per triangle, repeated for each vertex)
-    #         normals = np.repeat(
-    #             np.ascontiguousarray(robot.normals, dtype=np.float32),
-    #             3, axis=0
-    #         )
-
-    #         mesh = scene.visuals.Mesh(
-    #             vertices=vertices,
-    #             faces=faces,
-    #             vertex_colors=None,
-    #             color=(0.75, 0.75, 0.75, 1.0),
-    #             shading="flat",        # flat avoids smooth-shading normal issues
-    #             parent=self.view.scene,
-    #         )
-    #         print(f"[STL] Loaded: {len(faces)} triangles")
-    #     except Exception as e:
-    #         print(f"[STL] Failed to load {stl_path}: {e}")
+    
 
     def _load_stl(self, stl_path: str):
         try:
@@ -480,7 +591,7 @@ class RobotControlPanel(QGroupBox):
 class MainWindow(QWidget):
     def __init__(self):
         super().__init__()
-        self.setWindowTitle("Snower Dashboard")
+        self.setWindowTitle("SNOWER DASHBOARD")
         self.resize(1200, 800)
 
         # ROS Node
@@ -495,10 +606,24 @@ class MainWindow(QWidget):
         status_frame = QFrame()
         status_frame.setFrameShape(QFrame.Box)
         status_layout = QGridLayout(status_frame)
+
+        self.battery_percent_label = QLabel("-- %")
+        self.power_consumption_label = QLabel("-- W")
+        self.current_draw_label = QLabel("-- A")
+        self.state_health_label = QLabel("Good")
+
+
         status_layout.addWidget(QLabel("Battery Percentage:"), 0, 0)
+        status_layout.addWidget(self.battery_percent_label, 1, 0)
+
         status_layout.addWidget(QLabel("Power Consumption:"), 0, 1)
+        status_layout.addWidget(self.power_consumption_label, 1, 1)
+
         status_layout.addWidget(QLabel("Current Draw:"), 0, 2)
+        status_layout.addWidget(self.current_draw_label, 1, 2)
+
         status_layout.addWidget(QLabel("State of Health:"), 0, 3)
+        status_layout.addWidget(self.state_health_label, 1, 3)
         main_layout.addWidget(status_frame)
 
         # MAIN CONTENT
@@ -532,16 +657,38 @@ class MainWindow(QWidget):
         self.ros.thermal_signal.connect(self.thermal_panel.update_image)
         self.ros.pointcloud_signal.connect(self.pointcloud_panel.update_image)
         self.ros.power_signal.connect(self.update_power)
-        # `/ouster/points` arrives in the live sensor frame (`os_sensor`), so the
-        # current point cloud stays centered on the LiDAR each frame. Applying an
-        # `odom -> base_footprint` pose only to the STL mesh mixes coordinate
-        # frames and makes the 3D scene visibly drift apart as the robot moves.
-        # Keep the mesh in the same local frame as the scan until the cloud is
-        # explicitly transformed into `odom` too.
-        # self.ros.tf_signal.connect(self.pointcloud_panel.update_transform)
+       
 
     def update_power(self, payload):
-        pass  # update your status bar labels here
+
+        battery = payload["battery"]
+        system = payload["system"]
+
+        self.battery_percent_label.setText(
+            f"{battery['soc_percent']:.1f}%"
+        )
+
+        self.power_consumption_label.setText(
+            f"{system['total_power_w']:.1f} W"
+        )
+
+        self.current_draw_label.setText(
+            f"{battery['current_a']:.2f} A"
+        )
+
+        # simple SOH estimate from voltage
+        voltage = battery["voltage"]
+
+        if voltage >= 40.0:
+            soh = "Excellent"
+        elif voltage >= 38.5:
+            soh = "Good"
+        elif voltage >= 37.0:
+            soh = "Fair"
+        else:
+            soh = "Low"
+
+        self.state_health_label.setText(soh)
 
     def spin_ros(self):
         while rclpy.ok():

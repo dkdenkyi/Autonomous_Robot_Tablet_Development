@@ -119,3 +119,8 @@ usefull topics
 https://docs.ros.org/en/noetic/api/geometry_msgs/html/msg/Twist.html
 linear - X
 angular - z# Autonomous_Robot_Tablet_Development
+
+
+Issues to resolve:
+--original voltage supply from battery
+-- total point cloud points
