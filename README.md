@@ -124,3 +124,18 @@ angular - z# Autonomous_Robot_Tablet_Development
 Issues to resolve:
 --original voltage supply from battery
 -- total point cloud points
+--SLAM
+--stl model should be on the ground
+
+Always run this after changes to app.py
+cd /home/iotlabra/snowerApp
+./rebuild.sh
+
+![alt text](image.png)
+
+Edit app.py logic✅ Yes
+Add a new Python import in app.py✅ Yes — and add to hidden_imports in spec if it's a C extension
+Edit launch_app.sh❌ No
+Edit .desktop file❌ No
+Update ROS2 workspace (colcon build)✅ Yes
+Change environment variables❌ No — edit launch_app.sh only

@@ -9,3 +9,7 @@ numpy>=1.23,<2
 
 # Optional: for image conversions if needed
 # cv_bridge is provided by ROS 2 installation, not via pip
+
+
+# if you want QtAwesome icons instead
+pip install qtawesome
