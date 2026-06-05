@@ -1,9 +1,6 @@
 import sys
 sys.path.insert(0, "/home/iotlabra/.local/lib/python3.10/site-packages")
 
-# import matplotlib
-# matplotlib.use("Agg")  # must be before any other import
-
 from stl import mesh as stl_mesh
 from tf2_msgs.msg import TFMessage
 
@@ -13,7 +10,6 @@ import threading
 
 import numpy as np
 from sensor_msgs_py import point_cloud2
-#from power_pcb_msgs.msg import Ina219
 from std_msgs.msg import String
 from power_pcb_msgs.msg import PowerDatas
 from std_msgs.msg import Float32
@@ -192,7 +188,7 @@ class RosInterface(Node, QObject):
     thermal_signal = Signal(object)
     pointcloud_signal = Signal(object)
     power_signal = Signal(object)
-    tf_signal = Signal(object) 
+    tf_signal = Signal(object)
 
     def __init__(self, qt_parent=None):
         Node.__init__(self, "qt_dashboard_node")
@@ -200,12 +196,16 @@ class RosInterface(Node, QObject):
 
         self._pc_processing = False
         self.power_data = {}
-        self.battery_soc = None 
+        self.battery_soc = None
         self.battery_capacity_ah = 20.0
         self.last_time = None
-        
+
         self.bridge = CvBridge()
-        qos_profile = QoSProfile(reliability=ReliabilityPolicy.BEST_EFFORT, history=HistoryPolicy.KEEP_LAST, depth=1,)
+        qos_profile = QoSProfile(
+            reliability=ReliabilityPolicy.BEST_EFFORT,
+            history=HistoryPolicy.KEEP_LAST,
+            depth=1,
+        )
 
         # Subscribers
         self.create_subscription(PowerDatas, "/power_pcb/state", self.power_callback, qos_profile)
@@ -218,236 +218,93 @@ class RosInterface(Node, QObject):
         self.cmd_pub = self.create_publisher(Twist, "/cmd_vel", 10)
 
     def voltage_to_soc(self, voltage):
-
-        table = [(43.8, 100), (42.5, 98), (42.0, 95), (41.2, 85), (40.4, 75),
-            (39.8, 60), (39.4, 50), (39.0, 40), (38.6, 30), (38.2, 20),
-            (37.6, 10), (36.0, 0),
+        table = [
+            (43.8, 100), (42.5, 98), (42.0, 95), (41.2, 85), (40.4, 75),
+            (39.8, 60),  (39.4, 50), (39.0, 40), (38.6, 30), (38.2, 20),
+            (37.6, 10),  (36.0, 0),
         ]
-
         if voltage >= table[0][0]:
             return 100.0
-
         if voltage <= table[-1][0]:
             return 0.0
-
-        for i in range(len(table)-1):
-
+        for i in range(len(table) - 1):
             v1, soc1 = table[i]
-            v2, soc2 = table[i+1]
-
+            v2, soc2 = table[i + 1]
             if v1 >= voltage >= v2:
-
                 ratio = (voltage - v2) / (v1 - v2)
-
                 return soc2 + ratio * (soc1 - soc2)
-
         return 0.0
 
     # =========================================================
-    # Main Callback
+    # Callbacks
     # =========================================================
     def power_callback(self, msg):
-
         self.power_data = {}
-
         battery_voltage = None
 
-        # -------------------------------------------------
-        # Time delta
-        # -------------------------------------------------
         now = time.time()
-
         if self.last_time is None:
             self.last_time = now
             return
-
         dt = now - self.last_time
         self.last_time = now
 
-        # Safety clamp
         if dt <= 0.0 or dt > 5.0:
             return
 
-        # -------------------------------------------------
-        # Parse INA sensors
-        # -------------------------------------------------
         for i, sensor in enumerate(msg.ina_sensors):
-
-            label = (
-                sensor.label.strip()
-                if sensor.label
-                else f"unknown_{i}"
-            )
-
+            label = sensor.label.strip() if sensor.label else f"unknown_{i}"
             self.power_data[label] = {
-                "bus_v": float(sensor.bus_v),
+                "bus_v":      float(sensor.bus_v),
                 "current_ma": float(sensor.current_ma),
-                "power_mw": float(sensor.power_mw),
-                "load_v": float(sensor.load_v),
+                "power_mw":   float(sensor.power_mw),
+                "load_v":     float(sensor.load_v),
             }
-
-            # IMPORTANT:
-            # Replace "Battery" with your actual battery INA label
-            if label == "unknown_0":  # <-- change this to match your battery sensor's label
-
+            if label == "unknown_0":
                 battery_voltage = float(sensor.bus_v)
 
-        # -------------------------------------------------
-        # If no battery voltage available
-        # -------------------------------------------------
         if battery_voltage is None:
-
             print("WARNING: Battery voltage not detected")
             return
 
-        # -------------------------------------------------
-        # Initialize SOC from voltage on startup
-        # -------------------------------------------------
         if self.battery_soc is None:
+            self.battery_soc = self.voltage_to_soc(battery_voltage)
 
-            self.battery_soc = self.voltage_to_soc(
-                battery_voltage
-            )
-
-        # -------------------------------------------------
-        # Total power only
-        # -------------------------------------------------
-        total_power_w = (
-            sum(
-                v["power_mw"]
-                for v in self.power_data.values()
-            )
-            / 1000.0
-        )
-
-        # -------------------------------------------------
-        # Battery current
-        # -------------------------------------------------
-        current_a = float(msg.tot_current_a)
-
-        # Convention:
-        # negative = discharge
-        # positive = charging
-
-        # -------------------------------------------------
-        # Coulomb counting
-        # -------------------------------------------------
-        delta_ah = current_a * dt / 3600.0
-
-        delta_soc = (
-            delta_ah
-            / self.battery_capacity_ah
-        ) * 100.0
+        total_power_w = sum(v["power_mw"] for v in self.power_data.values()) / 1000.0
+        current_a     = float(msg.tot_current_a)
+        delta_ah      = current_a * dt / 3600.0
+        delta_soc     = (delta_ah / self.battery_capacity_ah) * 100.0
 
         self.battery_soc += delta_soc
+        self.battery_soc  = max(0.0, min(100.0, self.battery_soc))
 
-        # Clamp
-        self.battery_soc = max(
-            0.0,
-            min(100.0, self.battery_soc)
-        )
-
-        # -------------------------------------------------
-        # Voltage correction ONLY when idle
-        # -------------------------------------------------
         if abs(current_a) < 1.0:
+            voltage_soc      = self.voltage_to_soc(battery_voltage)
+            self.battery_soc = 0.98 * self.battery_soc + 0.02 * voltage_soc
 
-            voltage_soc = self.voltage_to_soc(
-                battery_voltage
-            )
-
-            # gentle drift correction
-            self.battery_soc = (
-                0.98 * self.battery_soc
-                + 0.02 * voltage_soc
-            )
-
-        # -------------------------------------------------
-        # Full-charge recalibration
-        # -------------------------------------------------
-        if (
-            battery_voltage > 43.5
-            and abs(current_a) < 0.5
-        ):
-
+        if battery_voltage > 43.5 and abs(current_a) < 0.5:
             self.battery_soc = 100.0
 
-        # -------------------------------------------------
-        # Empty recalibration
-        # -------------------------------------------------
         if battery_voltage < 36.0:
+            self.battery_soc = 75.0
 
-            self.battery_soc = 75.0 # battery is temporarily set to 75% when voltage is critically low,
-            
-        # -------------------------------------------------
-        # Remaining energy estimate
-        # -------------------------------------------------
-        battery_energy_wh = 38.4 * 20.0
+        battery_energy_wh   = 38.4 * 20.0
+        remaining_energy_wh = (self.battery_soc / 100.0) * battery_energy_wh
+        runtime_hours       = (remaining_energy_wh / total_power_w) if total_power_w > 5.0 else None
 
-        remaining_energy_wh = (
-            self.battery_soc / 100.0
-        ) * battery_energy_wh
-
-        # -------------------------------------------------
-        # Runtime estimate
-        # -------------------------------------------------
-        runtime_hours = None
-
-        if total_power_w > 5.0:
-
-            runtime_hours = (
-                remaining_energy_wh
-                / total_power_w
-            )
-
-        # -------------------------------------------------
-        # GUI payload
-        # -------------------------------------------------
         payload = {
-
             "devices": self.power_data,
-
             "battery": {
-
-                "voltage": round(
-                    battery_voltage,
-                    2
-                ),
-
-                "current_a": abs(round(
-                    current_a,
-                    2
-                )),
-
-                "soc_percent": round(
-                    self.battery_soc,
-                    1
-                ),
-
-                "remaining_energy_wh": round(
-                    remaining_energy_wh,
-                    1
-                ),
+                "voltage":              round(battery_voltage, 2),
+                "current_a":            abs(round(current_a, 2)),
+                "soc_percent":          round(self.battery_soc, 1),
+                "remaining_energy_wh":  round(remaining_energy_wh, 1),
             },
-
             "system": {
-
-                "total_power_w": round(
-                    total_power_w,
-                    2
-                ),
-
-                "runtime_hours": (
-                    round(runtime_hours, 2)
-                    if runtime_hours is not None
-                    else None
-                ),
-            }
+                "total_power_w":  round(total_power_w, 2),
+                "runtime_hours":  round(runtime_hours, 2) if runtime_hours is not None else None,
+            },
         }
-
-        # -------------------------------------------------
-        # Emit signal
-        # -------------------------------------------------
         self.power_signal.emit(payload)
 
     def rgb_callback(self, msg):
@@ -455,20 +312,17 @@ class RosInterface(Node, QObject):
         self.rgb_signal.emit(frame)
 
     def thermal_callback(self, msg):
-        frame = self.bridge.imgmsg_to_cv2(msg, "mono8")
+        frame   = self.bridge.imgmsg_to_cv2(msg, "mono8")
         thermal = cv2.applyColorMap(frame, cv2.COLORMAP_INFERNO)
         self.thermal_signal.emit(thermal)
 
-    
     def pc_callback(self, msg):
         if self._pc_processing:
             return
         self._pc_processing = True
-
         try:
-            # Structured array read — avoids Python list comprehension over 100k points
             structured = point_cloud2.read_points(
-                msg, field_names=("x", "y", "z"), skip_nans=True  # skip_nans=True drops NaN at read time
+                msg, field_names=("x", "y", "z"), skip_nans=True
             )
             points = np.column_stack([
                 structured["x"],
@@ -479,40 +333,33 @@ class RosInterface(Node, QObject):
             if len(points) == 0:
                 return
 
-            # Filter out Inf (NaN already dropped at read time)
-            valid = np.isfinite(points).all(axis=1)
+            valid  = np.isfinite(points).all(axis=1)
             points = points[valid]
 
-            # Filter out zero-range returns
             nonzero = np.linalg.norm(points, axis=1) > 0.1
-            points = points[nonzero]
+            points  = points[nonzero]
 
             if len(points) == 0:
                 return
 
             self.pointcloud_signal.emit(points)
-
         finally:
             self._pc_processing = False
 
     def send_velocity(self, linear, angular):
-        msg = Twist()
-        msg.linear.x = linear
-        msg.angular.z = angular
+        msg             = Twist()
+        msg.linear.x    = linear
+        msg.angular.z   = angular
         self.cmd_pub.publish(msg)
 
     def tf_callback(self, msg):
         for transform in msg.transforms:
-            # Filter for the transform you care about
             if (transform.header.frame_id == "odom" and
                     transform.child_frame_id == "base_footprint"):
-
                 t = transform.transform.translation
                 r = transform.transform.rotation
-
                 translation = np.array([t.x, t.y, t.z], dtype=np.float32)
                 quaternion  = np.array([r.x, r.y, r.z, r.w], dtype=np.float32)
-
                 self.tf_signal.emit((translation, quaternion))
                 break
 
@@ -524,7 +371,6 @@ class ImagePanel(QLabel):
     def __init__(self, title):
         super().__init__()
         self.setText(f"[ {title.upper()} ]")
-        self.setAlignment(Qt.AlignTop | Qt.AlignLeft)
         self.setAlignment(Qt.AlignCenter)
         self.setStyleSheet("""
             QLabel {
@@ -539,11 +385,11 @@ class ImagePanel(QLabel):
         """)
 
     def update_image(self, frame):
-        rgb = cv2.cvtColor(frame, cv2.COLOR_BGR2RGB)
-        h, w, ch = rgb.shape
-        bytes_per_line = ch * w
-        qt_image = QImage(rgb.data, w, h, bytes_per_line, QImage.Format_RGB888)
-        pixmap = QPixmap.fromImage(qt_image)
+        rgb            = cv2.cvtColor(frame, cv2.COLOR_BGR2RGB)
+        h, w, ch       = rgb.shape
+        bytes_per_line  = ch * w
+        qt_image       = QImage(rgb.data, w, h, bytes_per_line, QImage.Format_RGB888)
+        pixmap         = QPixmap.fromImage(qt_image)
         self.setPixmap(pixmap.scaled(
             self.width(), self.height(), Qt.KeepAspectRatio
         ))
@@ -558,15 +404,13 @@ class PointCloudPanel(QWidget):
         layout = QVBoxLayout(self)
         layout.setContentsMargins(0, 0, 0, 0)
 
-        # VisPy canvas — .native is the QWidget that embeds in Qt
         self.canvas = scene.SceneCanvas(
             keys="interactive",
             bgcolor="#1a1a1a",
-            show=False
+            show=False,
         )
         layout.addWidget(self.canvas.native)
 
-        # 3D view with turntable camera (free orbit/pan/zoom via mouse)
         self.view = self.canvas.central_widget.add_view()
         self.view.camera = scene.TurntableCamera(
             fov=60,
@@ -575,37 +419,32 @@ class PointCloudPanel(QWidget):
             azimuth=0,
         )
 
-        # --- Load STL mesh ---
         if stl_path:
             self._load_stl(stl_path)
 
-
-        # Scatter visual for point cloud
         self._scatter = scene.visuals.Markers(parent=self.view.scene)
         self._scatter.set_data(
             np.zeros((1, 3), dtype=np.float32),
-            face_color=(1, 1, 1, 0),  # invisible dummy
+            face_color=(1, 1, 1, 0),
             size=1,
         )
 
-        # Axes for orientation reference
         scene.visuals.XYZAxis(parent=self.view.scene)
         self._first_frame = True
 
-    
-
     def _load_stl(self, stl_path: str):
         try:
-            robot = stl_mesh.Mesh.from_file(stl_path)
+            robot    = stl_mesh.Mesh.from_file(stl_path)
             vertices = np.ascontiguousarray(
                 robot.vectors.reshape(-1, 3), dtype=np.float32
             )
 
-            # Center X/Y around origin
+            # ── Center X, Y, and Z all around the origin.
+            # update_transform is solely responsible for grounding the mesh;
+            # vertices must be centered so rotation math is correct.
             vertices[:, 0] -= (vertices[:, 0].max() + vertices[:, 0].min()) / 2.0
             vertices[:, 1] -= (vertices[:, 1].max() + vertices[:, 1].min()) / 2.0
-            # Ground at Z=0
-            vertices[:, 2] -= vertices[:, 2].min()
+            vertices[:, 2] -= (vertices[:, 2].max() + vertices[:, 2].min()) / 2.0
 
             self._mesh_vertices_original = vertices.copy()
 
@@ -619,11 +458,13 @@ class PointCloudPanel(QWidget):
                 parent=self.view.scene,
             )
 
-            # Place at origin immediately — no transform needed since
-            # vertices are already centered and grounded
-            self._robot_mesh.transform = scene.transforms.MatrixTransform(
-                np.eye(4, dtype=np.float32)
-            )
+            # Initial transform: identity rotation, mesh bottom at scene Z=0.
+            # This is a sane default before the first TF message arrives.
+            half_height      = (self._mesh_vertices_original[:, 2].max() -
+                                 self._mesh_vertices_original[:, 2].min()) / 2.0
+            init_mat         = np.eye(4, dtype=np.float32)
+            init_mat[2, 3]   = half_height
+            self._robot_mesh.transform = scene.transforms.MatrixTransform(init_mat)
 
             print(f"[STL] Loaded: {len(faces)} triangles")
         except Exception as e:
@@ -631,15 +472,13 @@ class PointCloudPanel(QWidget):
             self._robot_mesh = None
 
     def update_image(self, points: np.ndarray):
-        """Receives raw XYZ np.ndarray from ROS2 signal."""
         if len(points) == 0:
             return
 
-        # Compute TURBO colors from Z height
-        z = points[:, 2]
-        z_min, z_max = np.percentile(z, [5, 95])
-        t = np.clip((z - z_min) / (z_max - z_min + 1e-6), 0, 1)
-        colors = self._turbo_colormap(t)
+        z              = points[:, 2]
+        z_min, z_max   = np.percentile(z, [5, 95])
+        t              = np.clip((z - z_min) / (z_max - z_min + 1e-6), 0, 1)
+        colors         = self._turbo_colormap(t)
 
         self._scatter.set_data(
             points,
@@ -648,31 +487,25 @@ class PointCloudPanel(QWidget):
             edge_width=0,
         )
 
-        # Reset camera to fit data on first real frame
         if self._first_frame:
-            # Use robust bounds so a single stray return does not zoom the whole
-            # scene out into a postage stamp. Include Z as well; the old fit only
-            # considered X/Y, which could crop tall geometry.
-            lower = np.percentile(points, 1, axis=0)
-            upper = np.percentile(points, 99, axis=0)
+            lower  = np.percentile(points, 1,  axis=0)
+            upper  = np.percentile(points, 99, axis=0)
             center = (lower + upper) / 2.0
-            span = float(np.max(upper - lower))
+            span   = float(np.max(upper - lower))
 
-            self.view.camera.center = tuple(center)
+            self.view.camera.center   = tuple(center)
             self.view.camera.distance = max(span * 1.35, 2.0)
-            self._first_frame = False
+            self._first_frame         = False
 
         self.canvas.update()
 
     @staticmethod
     def _turbo_colormap(t: np.ndarray) -> np.ndarray:
-        """Approximate TURBO colormap → RGBA float32."""
         r = np.clip(0.1357 + t * (4.5974 - t * 6.8573), 0, 1)
         g = np.clip(0.0914 + t * (2.4566 + t * (-0.8626 - t * 1.8510)), 0, 1)
         b = np.clip(0.1067 + t * (3.1137 + t * (-7.2695 + t * 4.6155)), 0, 1)
         a = np.ones_like(r)
         return np.stack([r, g, b, a], axis=1).astype(np.float32)
-    
 
     def update_transform(self, payload):
         if not hasattr(self, '_robot_mesh') or self._robot_mesh is None:
@@ -680,10 +513,13 @@ class PointCloudPanel(QWidget):
 
         translation, quaternion = payload
 
-        # Only use X/Y from TF — ignore Z entirely, we control it
-        x, y = float(translation[0]), float(translation[1])
+        # Use all three TF axes.
+        # odom → base_footprint is expressed in the same coordinate frame
+        # as the Ouster point cloud, so Z here IS the ground height.
+        x = float(translation[0])
+        y = float(translation[1])
+        z = float(translation[2])  # ground level in point cloud frame
 
-        # Build pure rotation matrix (no translation yet)
         qx, qy, qz, qw = quaternion
         rot = np.array([
             [1-2*(qy*qy+qz*qz),   2*(qx*qy-qw*qz),   2*(qx*qz+qw*qy),  0.0],
@@ -692,17 +528,17 @@ class PointCloudPanel(QWidget):
             [                0,                  0,                  0,  1.0],
         ], dtype=np.float32)
 
-        # Rotate original vertices and find their lowest Z
-        verts_h = np.ones((len(self._mesh_vertices_original), 4), dtype=np.float32)
-        verts_h[:, :3] = self._mesh_vertices_original
-        rotated = (rot @ verts_h.T).T
-        z_ground = -rotated[:, 2].min()  # offset needed to put bottom at Z=0
+        # Rotate the centered mesh vertices and find the lowest point.
+        verts_h          = np.ones((len(self._mesh_vertices_original), 4), dtype=np.float32)
+        verts_h[:, :3]   = self._mesh_vertices_original
+        rotated          = (rot @ verts_h.T).T
+        mesh_bottom      = rotated[:, 2].min()  # negative value (mesh is centered)
 
-        # Now build final matrix: rotation + XY from TF + Z grounded
-        mat = rot.copy()
-        mat[0, 3] = x
-        mat[1, 3] = y
-        mat[2, 3] = z_ground
+        # Place the mesh so its bottom edge lands exactly on the TF ground plane.
+        mat        = rot.copy()
+        mat[0, 3]  = x
+        mat[1, 3]  = y
+        mat[2, 3]  = z - mesh_bottom  # TF Z + half-height of mesh
 
         self._robot_mesh.transform = scene.transforms.MatrixTransform(mat)
         self.canvas.update()
@@ -728,14 +564,13 @@ class RobotControlPanel(QGroupBox):
         self.ros = ros_interface
         self.setMaximumWidth(16777215)
         self.setMinimumWidth(260)
-        self.setMinimumHeight(200)   # ← add: enough for grid + slider + log label
+        self.setMinimumHeight(200)
 
-    
         layout = QVBoxLayout()
         layout.setContentsMargins(6, 18, 6, 6)
         layout.setSpacing(4)
 
-        # ── Button grid inside a stretch-filling container ──────────
+        # ── Button grid ─────────────────────────────────────────────
         grid_container = QWidget()
         grid_container.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Expanding)
         grid_layout = QVBoxLayout(grid_container)
@@ -744,11 +579,8 @@ class RobotControlPanel(QGroupBox):
         grid = QGridLayout()
         grid.setSpacing(4)
 
-        # All 3 columns share space equally
         for col in range(3):
             grid.setColumnStretch(col, 1)
-
-        # All 3 rows share space equally
         for row in range(3):
             grid.setRowStretch(row, 1)
 
@@ -759,7 +591,6 @@ class RobotControlPanel(QGroupBox):
         self.stop_btn     = QPushButton("STOP")
         self.stop_btn.setObjectName("stop_btn")
 
-        # No fixed or minimum heights — let the grid rows own the sizing
         for btn in [self.forward_btn, self.backward_btn,
                     self.left_btn, self.right_btn, self.stop_btn]:
             btn.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Expanding)
@@ -771,7 +602,7 @@ class RobotControlPanel(QGroupBox):
         grid.addWidget(self.backward_btn, 2, 1)
 
         grid_layout.addLayout(grid)
-        layout.addWidget(grid_container, stretch=3)  # grid gets 3 parts
+        layout.addWidget(grid_container, stretch=3)
 
         # ── Speed slider ─────────────────────────────────────────────
         speed_label = QLabel("SPEED")
@@ -782,7 +613,7 @@ class RobotControlPanel(QGroupBox):
         self.speed_slider.setValue(50)
         self.speed_slider.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Fixed)
 
-        layout.addWidget(speed_label,      stretch=0)
+        layout.addWidget(speed_label,       stretch=0)
         layout.addWidget(self.speed_slider, stretch=0)
 
         # ── Log ──────────────────────────────────────────────────────
@@ -794,29 +625,24 @@ class RobotControlPanel(QGroupBox):
         self.log.setMinimumHeight(32)
 
         layout.addWidget(log_label, stretch=0)
-        layout.addWidget(self.log,  stretch=1)  # log absorbs leftover space
-        
+        layout.addWidget(self.log,  stretch=1)
 
-        # ---------------- VELOCITY STATE ----------------
-        self.target_linear = 0.0
-        self.target_angular = 0.0
-        self.current_linear = 0.0
+        # ── Velocity state ───────────────────────────────────────────
+        self.target_linear   = 0.0
+        self.target_angular  = 0.0
+        self.current_linear  = 0.0
         self.current_angular = 0.0
-        self.max_linear_speed = 0.8
+        self.max_linear_speed  = 0.8
         self.max_angular_speed = 2.0
 
-        # ---------------- SMOOTHING PARAMS ----------------
-        # Tune these — higher = snappier, lower = smoother
-        self.alpha_linear = 0.18
+        self.alpha_linear  = 0.18
         self.alpha_angular = 0.18
-        self.deadzone = 0.01  # m/s — below this, snap to zero
+        self.deadzone      = 0.01
 
-        # ---------------- LOCK ----------------
-        self._lock = threading.Lock()
+        self._lock    = threading.Lock()
         self._running = True
-        
 
-        # ---------------- BUTTON CONNECTIONS ----------------
+        # ── Button connections ───────────────────────────────────────
         self.forward_btn.pressed.connect(lambda: self.start_command("FORWARD"))
         self.forward_btn.released.connect(self.stop_motion)
 
@@ -833,18 +659,13 @@ class RobotControlPanel(QGroupBox):
 
         self.setLayout(layout)
 
-        # START THREAD LAST        
         self._control_thread = threading.Thread(target=self._control_loop, daemon=True)
         self._control_thread.start()
-
-        
-
 
     def _control_loop(self):
         import time
         target_period = 0.050
-
-        next_tick = time.monotonic()
+        next_tick     = time.monotonic()
 
         while self._running:
             with self._lock:
@@ -861,20 +682,17 @@ class RobotControlPanel(QGroupBox):
 
             self.ros.send_velocity(lin, ang)
 
-            # Absolute tick scheduling — drifts never accumulate
-            next_tick += target_period
-            sleep_time = next_tick - time.monotonic()
+            next_tick  += target_period
+            sleep_time  = next_tick - time.monotonic()
             if sleep_time > 0:
                 time.sleep(sleep_time)
             else:
-                # We're behind — reset anchor to now instead of spiraling
                 next_tick = time.monotonic()
 
     def shutdown(self):
         self._running = False
         self._control_thread.join(timeout=1.0)
 
-    # ---------------- SET TARGETS ONLY ----------------
     def start_command(self, command):
         speed = self.speed_slider.value() / 100.0
         with self._lock:
@@ -903,16 +721,12 @@ class RobotControlPanel(QGroupBox):
             self.target_angular  = 0.0
             self.current_linear  = 0.0
             self.current_angular = 0.0
-        self.ros.send_velocity(0.0, 0.0)    
+        self.ros.send_velocity(0.0, 0.0)
 
-
-    # ---------------- SMOOTHING LOOP ----------------
     def update_velocity(self):
-        # Exponential smoothing — same alpha for both axes feels more natural
         self.current_linear  += self.alpha_linear  * (self.target_linear  - self.current_linear)
         self.current_angular += self.alpha_angular * (self.target_angular - self.current_angular)
 
-        # Deadzone snap — prevents endless micro-corrections after button release
         if abs(self.target_linear)  < 1e-6 and abs(self.current_linear)  < self.deadzone:
             self.current_linear = 0.0
         if abs(self.target_angular) < 1e-6 and abs(self.current_angular) < self.deadzone:
@@ -930,15 +744,13 @@ class MainWindow(QWidget):
         self.setWindowTitle("SNOWER DASHBOARD")
         self.resize(1200, 800)
 
-        # ROS Node
-        self.ros = RosInterface(qt_parent=self)
+        self.ros        = RosInterface(qt_parent=self)
         self.ros_thread = threading.Thread(target=self.spin_ros, daemon=True)
         self.ros_thread.start()
 
-        # UI Setup
         main_layout = QVBoxLayout()
 
-        # TOP STATUS BAR
+        # ── Top status bar ───────────────────────────────────────────
         status_frame = QFrame()
         status_frame.setFixedHeight(80)
         status_layout = QHBoxLayout(status_frame)
@@ -961,18 +773,18 @@ class MainWindow(QWidget):
 
             lbl = QLabel(top_label)
             lbl.setAlignment(Qt.AlignCenter)
-            lbl.setStyleSheet("color: #5a6480; font-size: 10px; font-weight: bold; letter-spacing: 2px; background: transparent;")
-            
+            lbl.setStyleSheet(
+                "color: #5a6480; font-size: 10px; font-weight: bold; "
+                "letter-spacing: 2px; background: transparent;"
+            )
+
             val = QLabel("--")
             val.setAlignment(Qt.AlignCenter)
-            val.setStyleSheet("""
-                color: #f5a623;
-                font-size: 24px;
-                font-weight: bold;
-                font-family: 'JetBrains Mono', monospace;
-                letter-spacing: 1px;
-                background: transparent;
-            """)
+            val.setStyleSheet(
+                "color: #f5a623; font-size: 24px; font-weight: bold; "
+                "font-family: 'JetBrains Mono', monospace; "
+                "letter-spacing: 1px; background: transparent;"
+            )
 
             vbox.addWidget(lbl)
             vbox.addWidget(val)
@@ -983,7 +795,7 @@ class MainWindow(QWidget):
             ("BATTERY",  "battery_percent_label"),
             ("POWER",    "power_consumption_label"),
             ("CURRENT",  "current_draw_label"),
-            ("HEALTH",   "state_health_label"),
+            ("VOLTAGE",  "voltage_label"),
         ]
 
         for i, (label, attr) in enumerate(stats):
@@ -993,91 +805,76 @@ class MainWindow(QWidget):
 
         main_layout.addWidget(status_frame)
 
-        # MAIN CONTENT
+        # ── Main content ─────────────────────────────────────────────
         content_layout = QHBoxLayout()
 
-        # LEFT: Point Cloud (VisPy interactive 3D)
-        self.pointcloud_panel = PointCloudPanel(stl_path="/home/iotlabra/snowerApp/Snower_whole_3d.stl")
+        self.pointcloud_panel = PointCloudPanel(
+            stl_path="/home/iotlabra/snowerApp/Snower_whole_3d.stl"
+        )
         self.pointcloud_panel.setMinimumWidth(500)
         content_layout.addWidget(self.pointcloud_panel)
 
-        # RIGHT: Camera + Controls
         right_layout = QVBoxLayout()
-        right_widget = QWidget()
+        right_widget  = QWidget()
         right_widget.setLayout(right_layout)
         right_widget.setMinimumWidth(300)
-        right_widget.setMaximumWidth(500)  # ← add this
+        right_widget.setMaximumWidth(500)
         right_widget.setSizePolicy(QSizePolicy.Preferred, QSizePolicy.Expanding)
         content_layout.addWidget(right_widget)
-        
-        self.thermal_panel = ImagePanel("Thermal Camera View")
-        self.rgb_panel = ImagePanel("RGB Camera View")
+
+        self.thermal_panel  = ImagePanel("Thermal Camera View")
+        self.rgb_panel      = ImagePanel("RGB Camera View")
         self.robot_controls = RobotControlPanel(self.ros)
 
         self.thermal_panel.setMinimumHeight(200)
         self.rgb_panel.setMinimumHeight(200)
         self.robot_controls.setMinimumHeight(400)
 
-        right_layout.addWidget(self.thermal_panel, stretch=2)
-        right_layout.addWidget(self.rgb_panel, stretch=2)
+        right_layout.addWidget(self.thermal_panel,  stretch=2)
+        right_layout.addWidget(self.rgb_panel,      stretch=2)
         right_layout.addWidget(self.robot_controls, stretch=3)
-        
-        
 
         main_layout.addLayout(content_layout)
         self.setLayout(main_layout)
 
-        # Connect ROS Signals
+        # ── Connect ROS signals ──────────────────────────────────────
         self.ros.rgb_signal.connect(self.rgb_panel.update_image)
         self.ros.thermal_signal.connect(self.thermal_panel.update_image)
         self.ros.pointcloud_signal.connect(self.pointcloud_panel.update_image)
         self.ros.power_signal.connect(self.update_power)
-       
+
 
     def update_power(self, payload):
-
         battery = payload["battery"]
-        system = payload["system"]
+        system  = payload["system"]
 
-        self.battery_percent_label.setText(
-            f"{battery['soc_percent']:.1f}%"
-        )
+        self.battery_percent_label.setText(f"{battery['soc_percent']:.1f}%")
+        self.power_consumption_label.setText(f"{system['total_power_w']:.1f} W")
+        self.current_draw_label.setText(f"{battery['current_a']:.2f} A")
 
-        self.power_consumption_label.setText(
-            f"{system['total_power_w']:.1f} W"
-        )
-
-        self.current_draw_label.setText(
-            f"{battery['current_a']:.2f} A"
-        )
-
-        # simple SOH estimate from voltage
         voltage = battery["voltage"]
 
-        if voltage >= 40.0:
-            soh = "Excellent"
-        elif voltage >= 38.5:
-            soh = "Good"
-        elif voltage >= 37.0:
-            soh = "Fair"
+        if voltage >= 41.0:
+            color = "#3ecf8e"   # green  — healthy
+        elif voltage >= 39.0:
+            color = "#f5a623"   # amber  — mid
+        elif voltage >= 37.5:
+            color = "#e05c1a"   # orange — low
         else:
-            soh = "Excellent"
+            color = "#ff2200"   # red    — critical
 
-        colors = {
-            "Excellent": "#3ecf8e",
-            "Good":      "#f5a623",
-            "Fair":      "#e05c1a",
-        }
-        color = colors.get(soh, "#f5a623")
-        self.state_health_label.setText(soh)
-        self.state_health_label.setStyleSheet(f"color: {color}; font-size: 22px; font-weight: bold;")
+        self.voltage_label.setText(f"{voltage:.1f}V")
+        self.voltage_label.setStyleSheet(
+            f"color: {color}; font-size: 22px; font-weight: bold; "
+            f"background: transparent;"
+        )
 
     def spin_ros(self):
         while rclpy.ok():
             rclpy.spin_once(self.ros, timeout_sec=0.001)
 
     def closeEvent(self, event):
-        self.robot_controls.shutdown()   # clean, encapsulated
+        self.robot_controls.shutdown()
         rclpy.shutdown()
         self.ros_thread.join(timeout=1.0)
         self.ros.destroy_node()
@@ -1088,9 +885,9 @@ class MainWindow(QWidget):
 # MAIN ENTRY
 # -----------------------------
 if __name__ == "__main__":
-    app = QApplication(sys.argv)  # Qt first
+    app = QApplication(sys.argv)
     app.setStyleSheet(GLOBAL_STYLE)
-    rclpy.init()                  # ROS second
+    rclpy.init()
     window = MainWindow()
     window.show()
     sys.exit(app.exec())
