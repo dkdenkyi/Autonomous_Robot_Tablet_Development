@@ -114,3 +114,4 @@ maintenance_guide.md
 rebuild.sh
 launch_app.sh
 app.spec
+.gitignore
