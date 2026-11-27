@@ -1,247 +1,451 @@
-# Autonomous Robot Tablet Development
+# Snower Autonomous Robot Tablet Dashboard
 
-Information and control dashboard for the **Snower** autonomous ground robot, built at Lapland University of Applied Sciences (IoT Lab). The dashboard runs as a desktop application on a touchscreen tablet (NVIDIA Jetson Orin Nano) and shows live robot data while allowing basic remote control.
+A touchscreen information and control dashboard for the **Snower autonomous ground robot**, developed at Lapland University of Applied Sciences (Lapland UAS), IoT Lab.
 
-The tablet only displays live data. It does not store any of the streamed data.
+The application provides a graphical interface for monitoring robot status, viewing live sensor data, and sending basic movement commands. It runs on a Linux-based touchscreen tablet and communicates with the robot using ROS 2.
+
+The project was developed as part of the thesis:
+
+**Development of Information and Control Tablet for Snower Autonomous Robot Platform**
+
+---
+
+## Overview
+
+The Snower tablet dashboard provides a human-machine interface for remote monitoring and basic control of the autonomous ground robot.
+
+The application combines sensor visualization, robot status monitoring, and control functionality into a single desktop interface.
+
+The dashboard is designed to:
+
+- Display live RGB and thermal camera images.
+- Visualize LiDAR point cloud data and the robot model.
+- Monitor battery and electrical power information.
+- Send movement commands to the robot.
+- Display robot navigation and status information.
+- Support remote restarting of the robot's ROS 2 service.
+- Provide a practical interface for operating and monitoring Snower.
+
+The tablet is intended for monitoring and control. **Live sensor data is displayed but is not stored by the dashboard.**
+
+---
+
+## System Architecture
+
+The dashboard runs on the tablet computer and communicates with the robot over a network using ROS 2.
+
+```text
+              Snower Robot
+        ┌──────────────────────┐
+        │ RGB Camera           │
+        │ Thermal Camera       │
+        │ LiDAR                │
+        │ Power Monitoring     │
+        │ Navigation System    │
+        └──────────┬───────────┘
+                   │
+              ROS 2 Topics
+                   │
+          Network Communication
+                   │
+        ┌──────────▼───────────┐
+        │  Tablet Dashboard    │
+        │                      │
+        │  RGB Visualization   │
+        │  Thermal View        │
+        │  Point Cloud View    │
+        │  Robot Status        │
+        │  Battery Monitoring  │
+        │  Drive Controls      │
+        └──────────────────────┘
+```
+
+The tablet receives robot information through ROS 2 topics and publishes movement commands through a velocity command topic.
+
+Remote service management is handled separately through SSH.
 
 ---
 
 ## Features
 
-- Multi-panel GUI layout built with PySide6 (Qt)
-- Live RGB camera panel
-- Live thermal camera panel
-- Point cloud panel with the robot model (STL)
-- Battery and power readouts from the robot
-- Arrow-button drive controls (Twist messages)
-- Remote restart of the robot's ROS2 Docker service over SSH, with confirmation and success/failure feedback
-- Packaged as a standalone Linux desktop application (PyInstaller) with a desktop launcher
+### Sensor visualization
 
-## Tech Stack
+- Live RGB camera stream.
+- Live thermal camera stream.
+- LiDAR point cloud visualization.
+- Robot STL model displayed within the point cloud view.
+- Multi-panel layout for simultaneous sensor monitoring.
 
-- Python 3.10+
-- PySide6 (Qt GUI)
-- ROS2 Humble (`rclpy`) for communication with the robot
-- OpenCV (camera handling), NumPy, Pillow
-- Open3D (optional, point clouds)
-- PyInstaller (packaging)
-- Git for version control
+### Robot monitoring
 
-## Hardware
+- Battery and electrical power information.
+- Robot navigation and position information.
+- Transform information from the robot's TF system.
+- Status information received from the robot.
 
-| Item | Model |
-|---|---|
-| Computer | NVIDIA Jetson Orin Nano Developer Kit (P3766) |
-| Display | Waveshare 15.6" touch LCD |
-| Power | Einhell CE-JS 12/1 jump-start power bank |
-| Enclosure | 3D-printed, modelled in FreeCAD 1.1 |
+### Robot control
+
+- Directional drive controls.
+- Forward and backward movement.
+- Left and right turning.
+- Velocity commands published using ROS 2 `geometry_msgs/Twist`.
+
+### Remote maintenance
+
+- Remote restart of the robot's ROS 2 Docker service.
+- SSH-based communication.
+- Restart confirmation before execution.
+- Success, failure, and connection feedback.
+
+### Application deployment
+
+- Linux desktop application.
+- PyInstaller-based executable packaging.
+- Desktop launcher integration.
+- Touchscreen-compatible graphical interface.
 
 ---
 
-## 1. Setup (Ubuntu)
+## Hardware
 
-### System packages
+| Component | Hardware |
+|---|---|
+| Robot | Snower autonomous ground robot |
+| Tablet computer | NVIDIA Jetson Orin Nano Developer Kit (P3766) |
+| Display | Waveshare 15.6-inch touchscreen LCD |
+| Power source | Einhell CE-JS 12/1 jump-start power bank |
+| Enclosure | 3D-printed enclosure |
+| Enclosure design | FreeCAD 1.1 |
 
-```bash
-sudo apt update
-sudo apt install python3 python3-venv python3-pip -y
+The dashboard is designed to operate on the Jetson-based tablet while receiving data from the robot over the network.
+
+---
+
+## Software and Technologies
+
+| Technology | Purpose |
+|---|---|
+| Python | Application development |
+| PySide6 | Graphical user interface |
+| Qt | Desktop application framework |
+| ROS 2 Humble | Robot communication |
+| `rclpy` | Python ROS 2 interface |
+| OpenCV | Image processing and camera handling |
+| NumPy | Numerical operations |
+| Pillow | Image handling |
+| VisPy | Point cloud visualization |
+| Open3D | Point cloud processing and visualization support |
+| PyInstaller | Application packaging |
+| Paramiko / SSH | Remote robot service management |
+| Git | Version control |
+
+The application uses a Python-based graphical interface with ROS 2 communication components.
+
+---
+
+## ROS 2 Communication
+
+The dashboard communicates with the robot through ROS 2 topics.
+
+### Robot data
+
+| Topic | Purpose |
+|---|---|
+| `/power_pcb/state` | Battery and electrical power information |
+| `/robot_description` | Robot model description |
+| `/tf` | Robot coordinate transforms |
+| `/odom` | Robot odometry and position information |
+| `/zed/zed_node/rgb/image_rect_color` | RGB camera stream |
+| `/seek/seek_node/image_thermal` | Thermal camera stream |
+| `/ouster/points` | LiDAR point cloud data |
+
+Topic availability depends on the robot's active ROS 2 configuration and running sensor nodes.
+
+### Drive control
+
+The dashboard publishes velocity commands using:
+
+```text
+geometry_msgs/Twist
 ```
 
-ROS2 Humble must also be installed and sourced (`source /opt/ros/humble/setup.bash`) so that `rclpy` is available.
+The main velocity fields are:
 
-### Project folder and virtual environment
+| Field | Function |
+|---|---|
+| `linear.x` | Forward and backward movement |
+| `angular.z` | Left and right turning |
+
+Movement commands are sent through the configured velocity command topic.
+
+The robot's navigation and control configuration must be compatible with the topic used by the dashboard.
+
+---
+
+## Installation and Development
+
+### Requirements
+
+- Ubuntu/Linux
+- Python 3.10+
+- ROS 2 Humble
+- Git
+- Python virtual environment support
+
+ROS 2 must be installed and configured on the development machine before running the application.
+
+### 1. Clone the repository
 
 ```bash
-mkdir myapp
-cd myapp
+git clone <repository-url>
+cd <repository-directory>
+```
+
+### 2. Source ROS 2
+
+```bash
+source /opt/ros/humble/setup.bash
+```
+
+### 3. Create a virtual environment
+
+```bash
 python3 -m venv venv
 source venv/bin/activate
 ```
 
-### Python dependencies
+For environments where ROS 2 Python packages are installed system-wide, create the virtual environment with access to system packages:
+
+```bash
+python3 -m venv --system-site-packages venv
+```
+
+This may be necessary for access to ROS 2 Python modules such as `rclpy`.
+
+### 4. Install Python dependencies
 
 ```bash
 pip install --upgrade pip
-pip install pyside6 opencv-python numpy pillow
+
+pip install pyside6
+pip install opencv-python
+pip install numpy
+pip install pillow
 pip install open3d
 pip install pyserial
 pip install websocket-client
+pip install paramiko
 ```
 
-### Run from source
+Some dependencies may already be available through the ROS 2 installation or the system environment.
+
+### 5. Run the application
 
 ```bash
+source /opt/ros/humble/setup.bash
+source venv/bin/activate
+
 python app.py
 ```
 
+The application should start and initialize its graphical interface and ROS 2 communication components.
+
 ---
 
-## 2. Build the Desktop Executable
+## Building the Desktop Application
+
+The dashboard can be packaged as a standalone Linux executable using PyInstaller.
+
+### Install PyInstaller
 
 ```bash
 pip install pyinstaller
 ```
 
-Build:
+### Build
 
 ```bash
 pyinstaller --onefile --windowed app.py
 ```
 
-Clean rebuild (recommended):
+The executable will be generated in:
+
+```text
+dist/
+└── app
+```
+
+### Clean rebuild
+
+When rebuilding after significant changes:
 
 ```bash
 rm -rf build dist *.spec
+
 pyinstaller --onefile --windowed app.py
 ```
 
-Build with ROS2 (`rclpy`) bundled:
+### ROS 2 packaging
 
-```bash
-pyinstaller --onefile \
-  --add-data "/opt/ros/humble/local/lib/python3.10/dist-packages/rosidl_parser/grammar.lark:rosidl_parser" \
-  --add-binary "/opt/ros/humble/local/lib/python3.10/dist-packages/rclpy/_rclpy_pybind11.cpython-310-aarch64-linux-gnu.so:rclpy" \
-  app.py
-```
+ROS 2 Python packages include native extensions and generated message dependencies. These may require additional PyInstaller configuration.
 
-Run the executable:
+A working build configuration may need to include:
 
-```bash
-./dist/app
-```
+- ROS 2 Python modules.
+- Native extension libraries.
+- Generated ROS 2 message packages.
+- Resource files.
+- Qt plugins.
+- Application assets.
 
-### Always rebuild after changes to `app.py`
+The packaged application should be tested on the target Jetson computer because a successful build on another Linux machine does not guarantee compatibility with the Jetson environment.
 
-```bash
-cd /home/iotlabra/snowerApp
-./rebuild.sh
-```
 
 ---
 
-## 3. Desktop Launcher
+## Remote Robot Service Management
 
-Create the launcher file:
+The dashboard provides a remote restart function for the robot's ROS 2 Docker service.
 
-```bash
-nano ~/.local/share/applications/robot-dashboard.desktop
+The restart workflow is:
+
+1. The user selects the restart function.
+2. A confirmation dialog is displayed.
+3. The application establishes an SSH connection to the robot.
+4. The ROS 2 Docker service is restarted.
+5. The dashboard reports the result.
+
+
+## Performance Evaluation
+
+The dashboard was evaluated using sensor-stream performance measurements.
+
+The evaluation focuses on the ability of the tablet interface to receive and display sensor information from the robot.
+
+### Sensor performance
+
+The following sensor streams were considered:
+
+- RGB camera
+- Thermal camera
+- LiDAR point cloud
+
+The measurements include:
+
+- ROS 2 message rate.
+- Average message interval.
+- Minimum and maximum message intervals.
+- Callback processing time.
+- UI refresh rate.
+- Displayed frame rate.
+
+### Example measured ROS 2 source rates
+
+The following values were observed during a combined sensor measurement:
+
+| Sensor | Measured source rate |
+|---|---:|
+| RGB camera | 6.13 Hz |
+| Thermal camera | 5.21 Hz |
+| LiDAR point cloud | 7.79 Hz |
+
+These values represent observed ROS 2 message rates during the measurement session. They are not equivalent to the dashboard's measured UI refresh rates.
+
+Actual performance depends on the robot's sensor configuration, network conditions, and tablet processing load.
+
+### Evaluation criteria
+
+The dashboard's sensor visualization can be evaluated by comparing the UI refresh rate with the source message rate.
+
+The target used for the sensor performance evaluation is:
+
+```text
+UI refresh rate ≥ 90% of source rate
 ```
 
-Paste:
-
-```ini
-[Desktop Entry]
-Version=1.0
-Type=Application
-Name=Robot Dashboard
-Comment=Sensor & Robot Control Interface
-Exec=/home/YOUR_USERNAME/myapp/dist/app
-Icon=/home/YOUR_USERNAME/myapp/assets/icon.png
-Terminal=false
-Categories=Utility;Engineering;
-```
-
-Make it executable and update the system:
-
-```bash
-chmod +x ~/.local/share/applications/robot-dashboard.desktop
-update-desktop-database ~/.local/share/applications
-```
-
-Optional: add a desktop shortcut:
-
-```bash
-cp ~/.local/share/applications/robot-dashboard.desktop ~/Desktop/
-chmod +x ~/Desktop/robot-dashboard.desktop
-```
+This criterion helps determine whether the dashboard displays incoming sensor data at a rate close to the rate at which it is published.
 
 ---
 
-## 4. Development Workflow
+## Reliability and Error Handling
 
-| Change | Rebuild needed? |
-|---|---|
-| Edit `app.py` logic | Yes |
-| Add a new Python import in `app.py` | Yes. If it is a C extension, also add it to `hidden_imports` in the spec file |
-| Edit `launch_app.sh` | No |
-| Edit the `.desktop` file | No |
-| Update the ROS2 workspace (`colcon build`) | Yes |
-| Change environment variables | No. Edit `launch_app.sh` only |
+The dashboard separates graphical interface operations from background communication and maintenance tasks to prevent blocking the user interface during longer operations.
 
----
+Remote service restart operations are performed in a background thread, allowing the interface to remain responsive while the SSH operation is in progress.
 
-## 5. ROS2 Topics
+The application provides feedback when a remote restart succeeds, fails, or cannot establish a connection.
 
-| Topic | Purpose |
-|---|---|
-| `/power_pcb/state` | Power usage of Snower |
-| `/robot_description` | Robot model (from the STL file) |
-| `/tf` | Robot transform (TF) locations |
-| `/odom` | Robot location |
-| `/cmd_vel_nav` | Drive control: up, down, left, right |
-
-Drive commands use [`geometry_msgs/Twist`](https://docs.ros.org/en/noetic/api/geometry_msgs/html/msg/Twist.html): `linear.x` is forward/backward speed and `angular.z` is turning speed.
+The dashboard is intended to display live data without maintaining a local historical database. If the network connection is interrupted, incoming sensor information may become unavailable until communication is restored.
 
 ---
 
-## 6. Remote Service Restart via SSH
+## Known Limitations and Future Development
 
-The dashboard has a restart button in the status bar. When clicked, it asks for confirmation, then opens an SSH connection to the robot in a background thread and restarts the ROS2 Docker service. The button shows whether the restart succeeded, failed or could not connect, then returns to its default state.
+The following areas remain relevant for continued development:
 
-The command it runs:
+- Improve the alignment of the robot STL model with the point cloud and ground plane.
+- Confirm the final robot velocity command topic and ESP32 command handling.
+- Improve the reliability of ROS 2 communication across the robot and tablet network.
+- Complete battery voltage and power monitoring integration.
+- Improve battery percentage and power-consumption calculations.
+- Complete SLAM-related visualization and integration.
+- Evaluate dashboard behavior during network interruptions.
+- Continue performance testing of sensor visualization and drive controls.
 
-```bash
-ssh <robot-user>@snower.local -t "sudo systemctl restart snower-ros2-docker.service"
-```
-
-### Setup on the dashboard machine
-
-Passwordless SSH access to the robot with a key pair:
-
-```bash
-ssh-keygen -t rsa
-ssh-copy-id <robot-user>@snower.local
-```
-
-### Setup on the robot
-
-Allow the robot user to restart this one service without a password prompt. This is needed because `systemctl` requires elevated privileges and the SSH session must run non-interactively.
-
-```bash
-sudo visudo
-```
-
-Add:
-
-```
-<robot-user> ALL=(ALL) NOPASSWD: /usr/bin/systemctl restart snower-ros2-docker.service
-```
-
-### Debugging a failed restart
-
-If any service in the startup chain fails, the full start fails (for example, when the remote controller is not connected). To find out why from the robot side, check the service state and logs:
-
-```bash
-systemctl status snower-ros2-docker.service
-journalctl -u snower-ros2-docker.service -n 100 --no-pager
-```
+These items may depend on the robot's hardware, ROS 2 configuration, and network environment.
 
 ---
 
-## 7. Known Issues and To-Do
+## Repository Structure
 
-- Original voltage supply from the battery
-- Total point cloud points
-- SLAM
-- The STL model should sit on the ground
-- Drive control: confirm the topic the robot listens on and that commands reach the robot's ESP32
+A typical project structure is:
+
+```text
+snowerApp/
+├── app.py
+├── rebuild.sh
+├── assets/
+│   └── icon.png
+├── README.md
+├── requirements.txt
+├── .gitignore
+└── dist/
+    └── app
+```
+
+Additional source files, configuration files, and assets may be included as the project develops.
+
+---
+
+## Security and Data Privacy
+
+The dashboard communicates with the robot over a network and uses SSH for remote service management.
+
+Security considerations:
+
+- Use SSH key-based authentication.
+- Do not commit private SSH keys.
+- Do not include passwords, tokens, or credentials in source code.
+- Do not expose SSH or ROS 2 communication ports directly to the public internet.
+- Use a trusted network or VPN for remote access.
+- Avoid publishing private network configuration or sensitive robot infrastructure details.
+
+The dashboard displays live robot data and does not store the streamed sensor data locally.
 
 ---
 
 ## Project Deliverables
 
-- Operational tablet with custom software
-- This repository with code and documentation
-- A concise user and maintenance guide
+The project includes:
 
-Ownership of the research data will be transferred to the commissioner, Lapland UAS / IoT Lab.
+- An operational touchscreen tablet interface.
+- Robot monitoring and control software.
+- Sensor visualization functionality.
+- Remote robot service management.
+- A packaged Linux desktop application.
+- Source code and technical documentation.
+- User and maintenance documentation.
+
+The project is developed at **Lapland University of Applied Sciences, IoT Lab**, for the Snower autonomous robot platform.
+
+Ownership of the research data is transferred to the commissioner, Lapland UAS / IoT Lab.
