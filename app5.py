@@ -7,6 +7,10 @@ from tf2_msgs.msg import TFMessage
 import sys
 import cv2
 import threading
+import subprocess
+import re
+
+import paramiko
 
 import numpy as np
 from sensor_msgs_py import point_cloud2
@@ -29,16 +33,22 @@ from vispy.app import use_app
 use_app("pyside6")
 
 from PySide6.QtWidgets import (
-    QApplication, QLabel, QFrame, QWidget, QVBoxLayout, QHBoxLayout,
+    QApplication, QLabel, QFrame, QWidget, QVBoxLayout, QHBoxLayout, QMessageBox,
     QPushButton, QSlider, QTextEdit, QGridLayout, QGroupBox, QSizePolicy)
 
 from PySide6.QtGui import QImage, QPixmap
-from PySide6.QtCore import Qt, QSize, QTimer, Signal, QObject
+from PySide6.QtCore import Qt, QSize, QTimer, Signal, QObject, QCoreApplication, QEvent, QRect
+
+from fps import FpsCounter
 
 
 #-----------------------------
 # GLOBAL STYLE
 #-----------------------------
+
+# Seconds without any message from the robot before the link counts as lost.
+# Keep it above the slowest message interval you measured.
+LINK_TIMEOUT = 2.0
 
 GLOBAL_STYLE = """
 /* ── Palette ──────────────────────────────────────────────── */
@@ -179,6 +189,121 @@ QScrollBar::add-line:vertical, QScrollBar::sub-line:vertical { height: 0; }
 """
 
 
+#-----------------------------
+# WIFI Connectivity Checker
+#-----------------------------
+class WifiConnector:
+    """Ensures Wi-Fi is enabled and connected to the target SSID using nmcli."""
+
+    TARGET_SSID = "Snower-5GHz"
+    TARGET_PASSWORD = None  # set if the network requires a password
+    CHECK_INTERVAL = 10.0   # seconds between connection checks
+
+    def __init__(self):
+        self._running = False
+        self._thread = None
+
+    # ── Public API ──────────────────────────────────────────
+    def start(self):
+        if self._running:
+            return
+        self._running = True
+        self._thread = threading.Thread(target=self._monitor_loop, daemon=True)
+        self._thread.start()
+
+    def stop(self):
+        self._running = False
+        if self._thread:
+            self._thread.join(timeout=2.0)
+
+    # ── Core logic ──────────────────────────────────────────
+    def _monitor_loop(self):
+        while self._running:
+            try:
+                self.turn_on_wifi()
+                self._ensure_connected()
+            except Exception as e:
+                print(f"[WIFI] Error: {e}")
+            time.sleep(self.CHECK_INTERVAL)
+
+    def status(self):
+        # Read only the Wi-Fi device. "nmcli device show" lists every device
+        # (docker0, ethernet, ...) and the first match may not be the Wi-Fi adapter.
+        cmd = ['nmcli', '-t', '-f', 'DEVICE,TYPE,STATE,CONNECTION', 'device', 'status']
+        result = subprocess.run(cmd, capture_output=True, text=True, timeout=10)
+        if result.returncode != 0:
+            return None, None
+
+        wifi_device = None
+        current_network = None
+        for line in result.stdout.splitlines():
+            parts = line.split(':')
+            if len(parts) >= 4 and parts[1] == 'wifi' and parts[2] == 'connected':
+                wifi_device = parts[0]
+                current_network = ':'.join(parts[3:]).strip()
+                break
+
+        ip_address = None
+        if wifi_device:
+            r = subprocess.run(['nmcli', '-g', 'IP4.ADDRESS', 'device', 'show', wifi_device],
+                               capture_output=True, text=True, timeout=10)
+            if r.returncode == 0 and r.stdout.strip():
+                ip_address = r.stdout.strip().splitlines()[0].split('/')[0]
+        return current_network, ip_address
+
+    def turn_on_wifi(self):
+        cmd_check_wifi = ['nmcli', 'radio', 'wifi']
+        result = subprocess.run(cmd_check_wifi, capture_output=True, text=True, timeout=10)
+
+        if result.returncode == 0:
+            if 'enabled' not in result.stdout.lower():
+                cmd_turn_on_wifi = ['nmcli', 'radio', 'wifi', 'on']
+                subprocess.run(cmd_turn_on_wifi, timeout=15)
+                time.sleep(20)
+                print("WiFi turned on successfully.")
+            else:
+                pass  # already on (no console message every check)
+        else:
+            print("Failed to check WiFi status.")
+
+    def wifi_scan(self):
+        cmd = ['nmcli', 'device', 'wifi', 'list']
+        result = subprocess.run(cmd, capture_output=True, text=True, timeout=30)
+        if result.returncode == 0:
+            output = result.stdout
+            networks = re.findall(r'\s+(.*?)\s+\d+\s+(.*?)\s+(.*?)\s+[\n\r]', output)
+            available_networks = [{'SSID': net[0], 'BSSID': net[1], 'MODE': net[2]} for net in networks]
+            return available_networks
+        else:
+            print(f"Failed to scan WiFi networks: {result.stderr}")
+            return []
+
+    def connect_wifi(self, ssid, password=None):
+        self.wifi_scan()
+        time.sleep(2)
+
+        cmd = ['nmcli', 'device', 'wifi', 'connect', ssid]
+        if password:
+            cmd += ['password', password]
+
+        result = subprocess.run(cmd, capture_output=True, text=True, timeout=30)
+        if result.returncode == 0:
+            print(f"Connected to {ssid}")
+            return True
+        else:
+            print(f"Failed to connect to {ssid}") #: {result.stderr}")
+            return False
+
+    # ── Ensure connection to target SSID ─────────────────────
+    def _ensure_connected(self):
+        current_network, ip_address = self.status()
+        if current_network == self.TARGET_SSID:
+            return
+
+        print(f"[WIFI] Not connected to {self.TARGET_SSID} (current: {current_network}) — connecting")
+        self.connect_wifi(self.TARGET_SSID, self.TARGET_PASSWORD)
+
+
 # -----------------------------
 # ROS INTERFACE
 # -----------------------------
@@ -199,6 +324,7 @@ class RosInterface(Node, QObject):
         self.battery_soc = None
         self.battery_capacity_ah = 20.0
         self.last_time = None
+        self.last_rx = 0.0          # time of the last message from the robot
 
         self.bridge = CvBridge()
         qos_profile = QoSProfile(
@@ -239,6 +365,7 @@ class RosInterface(Node, QObject):
     # Callbacks
     # =========================================================
     def power_callback(self, msg):
+        self.last_rx = time.monotonic()
         self.power_data = {}
         battery_voltage = None
 
@@ -308,15 +435,18 @@ class RosInterface(Node, QObject):
         self.power_signal.emit(payload)
 
     def rgb_callback(self, msg):
+        self.last_rx = time.monotonic()
         frame = self.bridge.imgmsg_to_cv2(msg, "bgr8")
         self.rgb_signal.emit(frame)
 
     def thermal_callback(self, msg):
+        self.last_rx = time.monotonic()
         frame   = self.bridge.imgmsg_to_cv2(msg, "mono8")
         thermal = cv2.applyColorMap(frame, cv2.COLORMAP_INFERNO)
         self.thermal_signal.emit(thermal)
 
     def pc_callback(self, msg):
+        self.last_rx = time.monotonic()
         if self._pc_processing:
             return
         self._pc_processing = True
@@ -353,6 +483,7 @@ class RosInterface(Node, QObject):
         self.cmd_pub.publish(msg)
 
     def tf_callback(self, msg):
+        self.last_rx = time.monotonic()
         for transform in msg.transforms:
             if (transform.header.frame_id == "odom" and
                     transform.child_frame_id == "base_footprint"):
@@ -370,6 +501,7 @@ class RosInterface(Node, QObject):
 class ImagePanel(QLabel):
     def __init__(self, title):
         super().__init__()
+        self.fps = FpsCounter(title)
         self.setText(f"[ {title.upper()} ]")
         self.setAlignment(Qt.AlignCenter)
         self.setStyleSheet("""
@@ -383,6 +515,7 @@ class ImagePanel(QLabel):
                 border-radius: 4px;
             }
         """)
+        
 
     def update_image(self, frame):
         rgb            = cv2.cvtColor(frame, cv2.COLOR_BGR2RGB)
@@ -393,6 +526,8 @@ class ImagePanel(QLabel):
         self.setPixmap(pixmap.scaled(
             self.width(), self.height(), Qt.KeepAspectRatio
         ))
+        self.fps.tick()
+        
 
 
 # -----------------------------
@@ -431,6 +566,14 @@ class PointCloudPanel(QWidget):
 
         scene.visuals.XYZAxis(parent=self.view.scene)
         self._first_frame = True
+        self._last_pinch_dist = 0.0
+        self.fps = FpsCounter("Point Cloud")
+
+        # Install on the QWindow — this is where 2-point TouchUpdate lives
+        self._window_filter_installed = False
+        self.canvas.native.setAttribute(Qt.WidgetAttribute.WA_AcceptTouchEvents, True)
+
+              
 
     def _load_stl(self, stl_path: str):
         try:
@@ -498,6 +641,8 @@ class PointCloudPanel(QWidget):
             self._first_frame         = False
 
         self.canvas.update()
+        self.fps.tick()
+    
 
     @staticmethod
     def _turbo_colormap(t: np.ndarray) -> np.ndarray:
@@ -542,6 +687,80 @@ class PointCloudPanel(QWidget):
 
         self._robot_mesh.transform = scene.transforms.MatrixTransform(mat)
         self.canvas.update()
+
+    def showEvent(self, event):
+        super().showEvent(event)
+        if not self._window_filter_installed:
+            win = self.canvas.native.window().windowHandle()
+            if win is not None:
+                win.installEventFilter(self)
+                self._window_filter_installed = True
+
+    def eventFilter(self, obj, event):
+        t = event.type()
+
+        if t in (QEvent.Type.TouchBegin, QEvent.Type.TouchUpdate, QEvent.Type.TouchEnd):
+            pts = event.points()
+            if not pts:
+                return False
+
+            # Only act if touch is inside the VisPy canvas
+            canvas_rect   = self.canvas.native.rect()
+            canvas_global = QRect(
+                self.canvas.native.mapToGlobal(canvas_rect.topLeft()),
+                self.canvas.native.mapToGlobal(canvas_rect.bottomRight()),
+            )
+            first_global = pts[0].globalPosition().toPoint()
+
+            if not canvas_global.contains(first_global):
+                return False  # outside canvas → Qt handles normally (buttons, sliders work)
+
+            # ── 2-finger pinch → zoom ────────────────────────────────
+            if len(pts) == 2 and t == QEvent.Type.TouchUpdate:
+                p0   = pts[0].position()
+                p1   = pts[1].position()
+                dist = ((p0.x()-p1.x())**2 + (p0.y()-p1.y())**2) ** 0.5
+
+                if self._last_pinch_dist > 0:
+                    scale = dist / self._last_pinch_dist
+                    self.view.camera.distance /= scale
+                    self.canvas.update()
+
+                self._last_pinch_dist = dist
+                return True  # consume — canvas handles this itself
+
+            # ── 1-finger → rotate/pan via synthetic mouse event ─────
+            else:
+                self._last_pinch_dist = 0.0
+
+                if len(pts) == 1:
+                    pos = self.canvas.native.mapFromGlobal(first_global)
+
+                    from PySide6.QtGui import QMouseEvent
+                    from PySide6.QtCore import QPointF
+
+                    if t == QEvent.Type.TouchBegin:
+                        mouse_type = QEvent.Type.MouseButtonPress
+                    elif t == QEvent.Type.TouchUpdate:
+                        mouse_type = QEvent.Type.MouseMove
+                    elif t == QEvent.Type.TouchEnd:
+                        mouse_type = QEvent.Type.MouseButtonRelease
+                    else:
+                        return False
+
+                    mouse_evt = QMouseEvent(
+                        mouse_type,
+                        QPointF(pos),
+                        QPointF(first_global),
+                        Qt.MouseButton.LeftButton,
+                        Qt.MouseButton.LeftButton if t != QEvent.Type.TouchEnd
+                            else Qt.MouseButton.NoButton,
+                        Qt.KeyboardModifier.NoModifier,
+                    )
+                    QApplication.sendEvent(self.canvas.native, mouse_evt)
+                    return True  # consume — we forwarded it manually
+
+        return False
 
     @staticmethod
     def _quaternion_to_matrix(q: np.ndarray, t: np.ndarray) -> np.ndarray:
@@ -610,7 +829,7 @@ class RobotControlPanel(QGroupBox):
         self.speed_slider = QSlider(Qt.Horizontal)
         self.speed_slider.setMinimum(0)
         self.speed_slider.setMaximum(100)
-        self.speed_slider.setValue(50)
+        self.speed_slider.setValue(70)
         self.speed_slider.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Fixed)
 
         layout.addWidget(speed_label,       stretch=0)
@@ -734,6 +953,168 @@ class RobotControlPanel(QGroupBox):
 
         self.ros.send_velocity(self.current_linear, self.current_angular)
 
+# ── Add this class (before MainWindow) ──────────────────────
+class RestartServiceButton(QPushButton):
+    # ── Configure these ──────────────────────────────────
+    SSH_HOST     = "snower.local"   # robot CPU IP or hostname
+    SSH_USER     = "robotics"
+    SSH_KEY_PATH = "/home/iotlabra/.ssh/id_rsa"   # set to None to use password
+    SSH_PASSWORD = None                             # only used if SSH_KEY_PATH is None
+    SSH_COMMAND  = "sudo systemctl restart snower-ros2-docker.service"
+    SSH_TIMEOUT  = 10
+    SSH_CMD_TIMEOUT = 60   # s allowed for the restart and health check
+    # ─────────────────────────────────────────────────────
+
+    _status_signal = Signal(str, str)   # (text, color)
+
+    def __init__(self, parent=None):
+        super().__init__("⟳  RESTART", parent)
+        self.setObjectName("restart_btn")
+        self.setFixedSize(130, 56)
+        self.setStyleSheet("""
+            QPushButton#restart_btn {
+                background-color: #1c2030;
+                border: 1px solid #f5a623;
+                color: #f5a623;
+                font-size: 12px;
+                font-weight: bold;
+                letter-spacing: 2px;
+                border-radius: 4px;
+            }
+            QPushButton#restart_btn:hover {
+                background-color: #f5a623;
+                color: #0d0f12;
+            }
+            QPushButton#restart_btn:pressed {
+                background-color: #e05c1a;
+                border-color: #e05c1a;
+                color: #0d0f12;
+            }
+            QPushButton#restart_btn:disabled {
+                background-color: #151820;
+                border: 1px solid #2a3050;
+                color: #5a6480;
+            }
+        """)
+        self._status_signal.connect(self._apply_status)
+        self.clicked.connect(self._on_clicked)
+
+    def _on_clicked(self):
+        dlg = QMessageBox(self)
+        dlg.setWindowTitle("Confirm Restart")
+        dlg.setText("Restart <b>snower-ros2-docker.service</b> on the robot?")
+        dlg.setInformativeText("This will interrupt all ROS2 nodes until the service comes back up.")
+        dlg.setStandardButtons(QMessageBox.Yes | QMessageBox.Cancel)
+        dlg.setDefaultButton(QMessageBox.Cancel)
+        dlg.setStyleSheet(GLOBAL_STYLE)
+        if dlg.exec() != QMessageBox.Yes:
+            return
+
+        self.setEnabled(False)
+        self._status_signal.emit("CONNECTING…", "#5a6480")
+        thread = threading.Thread(target=self._ssh_restart, daemon=True)
+        thread.start()
+
+    def _ssh_restart(self):
+        print("THREAD STARTED: ROBOT-GRADE RESTART")
+
+        client = None
+
+        try:
+            client = paramiko.SSHClient()
+            client.set_missing_host_key_policy(paramiko.AutoAddPolicy())
+
+            client.connect(
+                hostname=self.SSH_HOST,
+                username=self.SSH_USER,
+                key_filename=self.SSH_KEY_PATH,
+                timeout=self.SSH_TIMEOUT,
+            )
+
+            print("CONNECTED")
+            client.get_transport().set_keepalive(5)
+
+            # --- robot-grade command ---
+            cmd = (
+                "sudo -n systemctl restart snower-ros2-docker.service && "
+                "sleep 2 && "
+                "systemctl is-active snower-ros2-docker.service && "
+                "systemctl show -p SubState snower-ros2-docker.service"
+            )
+
+            stdin, stdout, stderr = client.exec_command(cmd, timeout=self.SSH_CMD_TIMEOUT)
+
+            # Wait for the command with a deadline (recv_exit_status alone can hang
+            # for a long time if the Wi-Fi link drops during the restart)
+            channel  = stdout.channel
+            deadline = time.monotonic() + self.SSH_CMD_TIMEOUT
+            while not channel.exit_status_ready():
+                if time.monotonic() > deadline:
+                    raise TimeoutError("restart command timed out")
+                time.sleep(0.2)
+
+            exit_code = stdout.channel.recv_exit_status()
+
+            output = stdout.read().decode(errors="ignore").strip()
+            error = stderr.read().decode(errors="ignore").strip()
+
+            print("EXIT CODE:", exit_code)
+            print("OUTPUT:\n", output)
+            print("ERROR:\n", error)
+
+            # --- parse health ---
+            lines = output.splitlines()
+
+            is_active = "active" in lines
+            is_running = any("SubState=running" in l for l in lines)
+
+            if exit_code == 0 and is_active and is_running:
+                self._status_signal.emit("✓ ROBOT OK", "#3ecf8e")
+                print("SERVICE HEALTHY")
+
+            else:
+                self._status_signal.emit("✗ SERVICE UNHEALTHY", "#ff2200")
+                print("SERVICE FAILED OR NOT STABLE")
+
+        except Exception as e:
+            import traceback
+            traceback.print_exc()
+            self._status_signal.emit(f"✗ {str(e)[:40]}", "#ff2200")
+
+        finally:
+            if client:
+                client.close()
+
+            # Reset label back to normal after 4 s
+            time.sleep(4)
+            self._status_signal.emit("⟳  RESTART", "#f5a623")
+
+        
+        
+
+    def _apply_status(self, text: str, color: str):
+        self.setText(text)
+        self.setEnabled(text == "⟳  RESTART")
+        self.setStyleSheet(f"""
+            QPushButton#restart_btn {{
+                background-color: #1c2030;
+                border: 1px solid {color};
+                color: {color};
+                font-size: 14px;
+                font-weight: bold;
+                letter-spacing: 2px;
+                border-radius: 4px;
+            }}
+            QPushButton#restart_btn:hover {{
+                background-color: {color};
+                color: #0d0f12;
+            }}
+            QPushButton#restart_btn:disabled {{
+                background-color: #151820;
+                border: 1px solid {color};
+                color: {color};
+            }}
+        """)
 
 # -----------------------------
 # MAIN WINDOW
@@ -747,8 +1128,20 @@ class MainWindow(QWidget):
         self.ros        = RosInterface(qt_parent=self)
         self.ros_thread = threading.Thread(target=self.spin_ros, daemon=True)
         self.ros_thread.start()
+        self.wifi = WifiConnector()
+        self.wifi.start()
 
         main_layout = QVBoxLayout()
+
+        # ── Link-loss banner (first widget, hidden while the link is OK) ──
+        self.link_banner = QLabel("NO LINK TO ROBOT - STOP WITH THE REMOTE CONTROLLER")
+        self.link_banner.setAlignment(Qt.AlignCenter)
+        self.link_banner.setStyleSheet(
+            "background: #ff2200; color: #0d0f12; font-size: 18px; "
+            "font-weight: bold; letter-spacing: 2px; border: none;"
+        )
+        self.link_banner.hide()
+        main_layout.addWidget(self.link_banner)
 
         # ── Top status bar ───────────────────────────────────────────
         status_frame = QFrame()
@@ -774,7 +1167,7 @@ class MainWindow(QWidget):
             lbl = QLabel(top_label)
             lbl.setAlignment(Qt.AlignCenter)
             lbl.setStyleSheet(
-                "color: #5a6480; font-size: 10px; font-weight: bold; "
+                "color: #5a6480; font-size: 18px; font-weight: bold; "
                 "letter-spacing: 2px; background: transparent;"
             )
 
@@ -802,6 +1195,12 @@ class MainWindow(QWidget):
             status_layout.addWidget(make_stat_widget(label, attr), stretch=1)
             if i < len(stats) - 1:
                 status_layout.addWidget(make_divider())
+                # ── Restart button — far right of status bar ─────────────────
+                #status_layout.addWidget(make_divider())
+        self.restart_btn = RestartServiceButton()
+        status_layout.addWidget(self.restart_btn)
+
+        
 
         main_layout.addWidget(status_frame)
 
@@ -843,6 +1242,12 @@ class MainWindow(QWidget):
         self.ros.pointcloud_signal.connect(self.pointcloud_panel.update_image)
         self.ros.power_signal.connect(self.update_power)
 
+        # ── Link monitor ─────────────────────────────────────────────
+        self._link_lost  = False
+        self._link_timer = QTimer(self)
+        self._link_timer.timeout.connect(self._check_link)
+        self._link_timer.start(500)
+
 
     def update_power(self, payload):
         battery = payload["battery"]
@@ -869,15 +1274,46 @@ class MainWindow(QWidget):
             f"background: transparent;"
         )
 
+    def _check_link(self):
+        """Warn and block drive input if no message arrived from the robot recently."""
+        lost   = (time.monotonic() - self.ros.last_rx) > LINK_TIMEOUT
+        c      = self.robot_controls
+        arrows = (c.forward_btn, c.backward_btn, c.left_btn, c.right_btn)
+
+        if lost and not self._link_lost:
+            self._link_lost = True
+            c.emergency_stop()          # zero targets, so a stop is sent first when the link returns
+            for b in arrows:
+                b.setEnabled(False)     # the STOP button stays enabled
+            for lbl in (self.battery_percent_label, self.power_consumption_label,
+                        self.current_draw_label, self.voltage_label):
+                lbl.setText("--")
+            self.link_banner.show()
+        elif not lost and self._link_lost:
+            self._link_lost = False
+            for b in arrows:
+                b.setEnabled(True)
+            self.link_banner.hide()
+
     def spin_ros(self):
-        while rclpy.ok():
-            rclpy.spin_once(self.ros, timeout_sec=0.001)
+        self._ros_running = True
+        while rclpy.ok() and self._ros_running:
+            rclpy.spin_once(self.ros, timeout_sec=0.05)
 
     def closeEvent(self, event):
+        self._link_timer.stop()
+        self.robot_controls.emergency_stop()   # send a stop before closing
+        time.sleep(0.1)
         self.robot_controls.shutdown()
-        rclpy.shutdown()
-        self.ros_thread.join(timeout=1.0)
+        self.wifi.stop()
+
+        # Stop spin loop first, then wait for thread
+        self._ros_running = False
+        self.ros_thread.join(timeout=2.0)
+
+        # Now safe to shut down ROS
         self.ros.destroy_node()
+        rclpy.shutdown()
         event.accept()
 
 
@@ -885,8 +1321,25 @@ class MainWindow(QWidget):
 # MAIN ENTRY
 # -----------------------------
 if __name__ == "__main__":
+    #QCoreApplication.setAttribute(Qt.ApplicationAttribute.AA_SynthesizeMouseForUnhandledTouchEvents, False)
+    
     app = QApplication(sys.argv)
     app.setStyleSheet(GLOBAL_STYLE)
+
+    # ── Global touch debug filter ────────────────────────────
+    class AppTouchDebugFilter(QObject):
+        def eventFilter(self, obj, event):
+            t = event.type()
+            if t in (QEvent.Type.TouchBegin, QEvent.Type.TouchUpdate,
+                     QEvent.Type.TouchEnd, QEvent.Type.TouchCancel):
+                '''print(f"[APP FILTER] touch {t} on {obj.__class__.__name__} | "
+                      f"points: {len(event.points())}")'''
+            return False  # don't consume, just observe
+
+    _dbg = AppTouchDebugFilter()
+    app.installEventFilter(_dbg)
+    # ────────────────────────────────────────────────────────
+
     rclpy.init()
     window = MainWindow()
     window.show()

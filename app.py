@@ -8,6 +8,8 @@ import sys
 import cv2
 import threading
 
+import paramiko
+
 import numpy as np
 from sensor_msgs_py import point_cloud2
 from std_msgs.msg import String
@@ -29,11 +31,11 @@ from vispy.app import use_app
 use_app("pyside6")
 
 from PySide6.QtWidgets import (
-    QApplication, QLabel, QFrame, QWidget, QVBoxLayout, QHBoxLayout,
+    QApplication, QLabel, QFrame, QWidget, QVBoxLayout, QHBoxLayout, QMessageBox,
     QPushButton, QSlider, QTextEdit, QGridLayout, QGroupBox, QSizePolicy)
 
 from PySide6.QtGui import QImage, QPixmap
-from PySide6.QtCore import Qt, QSize, QTimer, Signal, QObject
+from PySide6.QtCore import Qt, QSize, QTimer, Signal, QObject, QCoreApplication, QEvent, QRect
 
 
 #-----------------------------
@@ -178,6 +180,20 @@ QScrollBar::handle:vertical:hover {
 QScrollBar::add-line:vertical, QScrollBar::sub-line:vertical { height: 0; }
 """
 
+
+class RateCounter:
+    def __init__(self, name, every=5.0):
+        self.name, self.every = name, every
+        self.count = 0
+        self.t0 = time.monotonic()
+
+    def tick(self):
+        self.count += 1
+        now = time.monotonic()
+        if now - self.t0 >= self.every:
+            print(f"[RATE] {self.name}: {self.count / (now - self.t0):.1f} Hz")
+            self.count = 0
+            self.t0 = now
 
 # -----------------------------
 # ROS INTERFACE
@@ -431,6 +447,13 @@ class PointCloudPanel(QWidget):
 
         scene.visuals.XYZAxis(parent=self.view.scene)
         self._first_frame = True
+        self._last_pinch_dist = 0.0
+
+        # Install on the QWindow — this is where 2-point TouchUpdate lives
+        self._window_filter_installed = False
+        self.canvas.native.setAttribute(Qt.WidgetAttribute.WA_AcceptTouchEvents, True)
+
+              
 
     def _load_stl(self, stl_path: str):
         try:
@@ -498,6 +521,7 @@ class PointCloudPanel(QWidget):
             self._first_frame         = False
 
         self.canvas.update()
+    
 
     @staticmethod
     def _turbo_colormap(t: np.ndarray) -> np.ndarray:
@@ -542,6 +566,80 @@ class PointCloudPanel(QWidget):
 
         self._robot_mesh.transform = scene.transforms.MatrixTransform(mat)
         self.canvas.update()
+
+    def showEvent(self, event):
+        super().showEvent(event)
+        if not self._window_filter_installed:
+            win = self.canvas.native.window().windowHandle()
+            if win is not None:
+                win.installEventFilter(self)
+                self._window_filter_installed = True
+
+    def eventFilter(self, obj, event):
+        t = event.type()
+
+        if t in (QEvent.Type.TouchBegin, QEvent.Type.TouchUpdate, QEvent.Type.TouchEnd):
+            pts = event.points()
+            if not pts:
+                return False
+
+            # Only act if touch is inside the VisPy canvas
+            canvas_rect   = self.canvas.native.rect()
+            canvas_global = QRect(
+                self.canvas.native.mapToGlobal(canvas_rect.topLeft()),
+                self.canvas.native.mapToGlobal(canvas_rect.bottomRight()),
+            )
+            first_global = pts[0].globalPosition().toPoint()
+
+            if not canvas_global.contains(first_global):
+                return False  # outside canvas → Qt handles normally (buttons, sliders work)
+
+            # ── 2-finger pinch → zoom ────────────────────────────────
+            if len(pts) == 2 and t == QEvent.Type.TouchUpdate:
+                p0   = pts[0].position()
+                p1   = pts[1].position()
+                dist = ((p0.x()-p1.x())**2 + (p0.y()-p1.y())**2) ** 0.5
+
+                if self._last_pinch_dist > 0:
+                    scale = dist / self._last_pinch_dist
+                    self.view.camera.distance /= scale
+                    self.canvas.update()
+
+                self._last_pinch_dist = dist
+                return True  # consume — canvas handles this itself
+
+            # ── 1-finger → rotate/pan via synthetic mouse event ─────
+            else:
+                self._last_pinch_dist = 0.0
+
+                if len(pts) == 1:
+                    pos = self.canvas.native.mapFromGlobal(first_global)
+
+                    from PySide6.QtGui import QMouseEvent
+                    from PySide6.QtCore import QPointF
+
+                    if t == QEvent.Type.TouchBegin:
+                        mouse_type = QEvent.Type.MouseButtonPress
+                    elif t == QEvent.Type.TouchUpdate:
+                        mouse_type = QEvent.Type.MouseMove
+                    elif t == QEvent.Type.TouchEnd:
+                        mouse_type = QEvent.Type.MouseButtonRelease
+                    else:
+                        return False
+
+                    mouse_evt = QMouseEvent(
+                        mouse_type,
+                        QPointF(pos),
+                        QPointF(first_global),
+                        Qt.MouseButton.LeftButton,
+                        Qt.MouseButton.LeftButton if t != QEvent.Type.TouchEnd
+                            else Qt.MouseButton.NoButton,
+                        Qt.KeyboardModifier.NoModifier,
+                    )
+                    QApplication.sendEvent(self.canvas.native, mouse_evt)
+                    return True  # consume — we forwarded it manually
+
+        return False
 
     @staticmethod
     def _quaternion_to_matrix(q: np.ndarray, t: np.ndarray) -> np.ndarray:
@@ -610,7 +708,7 @@ class RobotControlPanel(QGroupBox):
         self.speed_slider = QSlider(Qt.Horizontal)
         self.speed_slider.setMinimum(0)
         self.speed_slider.setMaximum(100)
-        self.speed_slider.setValue(50)
+        self.speed_slider.setValue(70)
         self.speed_slider.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Fixed)
 
         layout.addWidget(speed_label,       stretch=0)
@@ -734,6 +832,157 @@ class RobotControlPanel(QGroupBox):
 
         self.ros.send_velocity(self.current_linear, self.current_angular)
 
+# ── Add this class (before MainWindow) ──────────────────────
+class RestartServiceButton(QPushButton):
+    # ── Configure these ──────────────────────────────────
+    SSH_HOST     = "snower.local"   # robot CPU IP or hostname
+    SSH_USER     = "robotics"
+    SSH_KEY_PATH = "/home/iotlabra/.ssh/id_rsa"   # set to None to use password
+    SSH_PASSWORD = None                             # only used if SSH_KEY_PATH is None
+    SSH_COMMAND  = "sudo systemctl restart snower-ros2-docker.service"
+    SSH_TIMEOUT  = 10
+    # ─────────────────────────────────────────────────────
+
+    _status_signal = Signal(str, str)   # (text, color)
+
+    def __init__(self, parent=None):
+        super().__init__("⟳  RESTART", parent)
+        self.setObjectName("restart_btn")
+        self.setFixedSize(130, 56)
+        self.setStyleSheet("""
+            QPushButton#restart_btn {
+                background-color: #1c2030;
+                border: 1px solid #f5a623;
+                color: #f5a623;
+                font-size: 12px;
+                font-weight: bold;
+                letter-spacing: 2px;
+                border-radius: 4px;
+            }
+            QPushButton#restart_btn:hover {
+                background-color: #f5a623;
+                color: #0d0f12;
+            }
+            QPushButton#restart_btn:pressed {
+                background-color: #e05c1a;
+                border-color: #e05c1a;
+                color: #0d0f12;
+            }
+            QPushButton#restart_btn:disabled {
+                background-color: #151820;
+                border: 1px solid #2a3050;
+                color: #5a6480;
+            }
+        """)
+        self._status_signal.connect(self._apply_status)
+        self.clicked.connect(self._on_clicked)
+
+    def _on_clicked(self):
+        dlg = QMessageBox(self)
+        dlg.setWindowTitle("Confirm Restart")
+        dlg.setText("Restart <b>snower-ros2-docker.service</b> on the robot?")
+        dlg.setInformativeText("This will interrupt all ROS2 nodes until the service comes back up.")
+        dlg.setStandardButtons(QMessageBox.Yes | QMessageBox.Cancel)
+        dlg.setDefaultButton(QMessageBox.Cancel)
+        dlg.setStyleSheet(GLOBAL_STYLE)
+        if dlg.exec() != QMessageBox.Yes:
+            return
+
+        self.setEnabled(False)
+        self._status_signal.emit("CONNECTING…", "#5a6480")
+        thread = threading.Thread(target=self._ssh_restart, daemon=True)
+        thread.start()
+
+    def _ssh_restart(self):
+        print("THREAD STARTED: ROBOT-GRADE RESTART")
+
+        client = None
+
+        try:
+            client = paramiko.SSHClient()
+            client.set_missing_host_key_policy(paramiko.AutoAddPolicy())
+
+            client.connect(
+                hostname=self.SSH_HOST,
+                username=self.SSH_USER,
+                key_filename=self.SSH_KEY_PATH,
+                timeout=self.SSH_TIMEOUT,
+            )
+
+            print("CONNECTED")
+
+            # --- robot-grade command ---
+            cmd = (
+                "sudo -n systemctl restart snower-ros2-docker.service && "
+                "sleep 2 && "
+                "systemctl is-active snower-ros2-docker.service && "
+                "systemctl show -p SubState snower-ros2-docker.service"
+            )
+
+            stdin, stdout, stderr = client.exec_command(cmd)
+
+            exit_code = stdout.channel.recv_exit_status()
+
+            output = stdout.read().decode(errors="ignore").strip()
+            error = stderr.read().decode(errors="ignore").strip()
+
+            print("EXIT CODE:", exit_code)
+            print("OUTPUT:\n", output)
+            print("ERROR:\n", error)
+
+            # --- parse health ---
+            lines = output.splitlines()
+
+            is_active = "active" in lines
+            is_running = any("SubState=running" in l for l in lines)
+
+            if exit_code == 0 and is_active and is_running:
+                self._status_signal.emit("✓ ROBOT OK", "#3ecf8e")
+                print("SERVICE HEALTHY")
+
+            else:
+                self._status_signal.emit("✗ SERVICE UNHEALTHY", "#ff2200")
+                print("SERVICE FAILED OR NOT STABLE")
+
+        except Exception as e:
+            import traceback
+            traceback.print_exc()
+            self._status_signal.emit(f"✗ {str(e)[:40]}", "#ff2200")
+
+        finally:
+            if client:
+                client.close()
+
+            # Reset label back to normal after 4 s
+            time.sleep(4)
+            self._status_signal.emit("⟳  RESTART", "#f5a623")
+
+        
+        
+
+    def _apply_status(self, text: str, color: str):
+        self.setText(text)
+        self.setEnabled(text == "⟳  RESTART")
+        self.setStyleSheet(f"""
+            QPushButton#restart_btn {{
+                background-color: #1c2030;
+                border: 1px solid {color};
+                color: {color};
+                font-size: 12px;
+                font-weight: bold;
+                letter-spacing: 2px;
+                border-radius: 4px;
+            }}
+            QPushButton#restart_btn:hover {{
+                background-color: {color};
+                color: #0d0f12;
+            }}
+            QPushButton#restart_btn:disabled {{
+                background-color: #151820;
+                border: 1px solid {color};
+                color: {color};
+            }}
+        """)
 
 # -----------------------------
 # MAIN WINDOW
@@ -802,6 +1051,12 @@ class MainWindow(QWidget):
             status_layout.addWidget(make_stat_widget(label, attr), stretch=1)
             if i < len(stats) - 1:
                 status_layout.addWidget(make_divider())
+                # ── Restart button — far right of status bar ─────────────────
+                #status_layout.addWidget(make_divider())
+        self.restart_btn = RestartServiceButton()
+        status_layout.addWidget(self.restart_btn)
+
+        
 
         main_layout.addWidget(status_frame)
 
@@ -870,13 +1125,19 @@ class MainWindow(QWidget):
         )
 
     def spin_ros(self):
-        while rclpy.ok():
-            rclpy.spin_once(self.ros, timeout_sec=0.001)
+        self._ros_running = True
+        while rclpy.ok() and self._ros_running:
+            rclpy.spin_once(self.ros, timeout_sec=0.05)
 
     def closeEvent(self, event):
         self.robot_controls.shutdown()
+
+        # Stop spin loop first, then wait for thread
+        self._ros_running = False
+        self.ros_thread.join(timeout=2.0)
+
+        # Now safe to shut down ROS
         rclpy.shutdown()
-        self.ros_thread.join(timeout=1.0)
         self.ros.destroy_node()
         event.accept()
 
@@ -885,8 +1146,25 @@ class MainWindow(QWidget):
 # MAIN ENTRY
 # -----------------------------
 if __name__ == "__main__":
+    #QCoreApplication.setAttribute(Qt.ApplicationAttribute.AA_SynthesizeMouseForUnhandledTouchEvents, False)
+    
     app = QApplication(sys.argv)
     app.setStyleSheet(GLOBAL_STYLE)
+
+    # ── Global touch debug filter ────────────────────────────
+    class AppTouchDebugFilter(QObject):
+        def eventFilter(self, obj, event):
+            t = event.type()
+            if t in (QEvent.Type.TouchBegin, QEvent.Type.TouchUpdate,
+                     QEvent.Type.TouchEnd, QEvent.Type.TouchCancel):
+                '''print(f"[APP FILTER] touch {t} on {obj.__class__.__name__} | "
+                      f"points: {len(event.points())}")'''
+            return False  # don't consume, just observe
+
+    _dbg = AppTouchDebugFilter()
+    app.installEventFilter(_dbg)
+    # ────────────────────────────────────────────────────────
+
     rclpy.init()
     window = MainWindow()
     window.show()
