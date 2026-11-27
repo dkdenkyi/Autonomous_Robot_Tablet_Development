@@ -107,3 +107,6 @@ htmlcov/
 ########################################
 
 .ipynb_checkpoints/
+
+# Generated / old files
+app.spec
