@@ -112,3 +112,6 @@ htmlcov/
 app.spec
 maintenance_guide.md
 .gitignore
+rebuild.sh
+launch_app.sh
+app.spec
